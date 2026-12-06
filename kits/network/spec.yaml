@@ -8,6 +8,12 @@ capabilities:
       runtime:
         allow:
           - github.com
+          # Claude Code / Remote Control: API, claude.ai login, and OAuth
+          # token exchange and refresh (platform.claude.com)
+          - api.anthropic.com
+          - claude.ai
+          - claude.com
+          - platform.claude.com
           # Go module proxy and checksum database (go mod download / go get)
           - proxy.golang.org
           - sum.golang.org
