@@ -8,3 +8,11 @@ capabilities:
       runtime:
         allow:
           - github.com
+          # Go module proxy and checksum database (go mod download / go get)
+          - proxy.golang.org
+          - sum.golang.org
+          # Go docs, used by WebFetch
+          - go.dev
+          - pkg.go.dev
+          # Raw file fetches from GitHub
+          - raw.githubusercontent.com
