@@ -1,5 +1,5 @@
-#@ Template: install.sh fills in the @...@ placeholders and writes the result to
-#@ ~/.config/systemd/user/sbx-claude.service. Don't install this file directly.
+#@ Template: `sbxctl install` / `sbxctl reload` fill in the @...@ placeholders
+#@ and write ~/.config/systemd/user/sbx-claude.service. Don't install it directly.
 [Unit]
 Description=Claude agent in Docker sandbox (sbx-frodo)
 Wants=network-online.target
@@ -10,11 +10,17 @@ StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
-Type=simple
+# Ready only once Remote Control prints its session URL (see `sbxctl _run`).
+# If that doesn't happen within TimeoutStartSec, e.g. because Claude sits at a
+# login or first-run prompt, systemd kills it and the start fails.
+Type=notify
+NotifyAccess=all
+TimeoutStartSec=120
 WorkingDirectory=@REPO_DIR@
 Environment=PATH=@PATH@
 EnvironmentFile=-@ENV_FILE@
-ExecStart=@SBX@ env run
+StandardInput=null
+ExecStart=@REPO_DIR@/sbxctl _run
 Restart=always
 RestartSec=10
 TimeoutStopSec=30
