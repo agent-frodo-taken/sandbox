@@ -10,14 +10,6 @@
       "Write",
       "Glob",
       "Grep",
-      "Bash(go *)",
-      "Bash(gofmt *)",
-      "Bash(goimports *)",
-      "Bash(gopls *)",
-      "Bash(golangci-lint *)",
-      "Bash(staticcheck *)",
-      "Bash(govulncheck *)",
-      "Bash(dlv *)",
       "Bash(make *)",
       "Bash(git status *)",
       "Bash(git diff *)",
@@ -70,9 +62,7 @@
       "Bash(cp *)",
       "Bash(mv *)",
       "WebFetch(domain:github.com)",
-      "WebFetch(domain:raw.githubusercontent.com)",
-      "WebFetch(domain:pkg.go.dev)",
-      "WebFetch(domain:go.dev)"
+      "WebFetch(domain:raw.githubusercontent.com)"
     ],
     "deny": [
       "Bash(git push --force *)",

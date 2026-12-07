@@ -1,0 +1,7 @@
+# Added for instances with gpu=yes: the AMD GPU's render node (graphics,
+# video) and kfd (ROCm compute).
+services:
+  agent:
+    devices:
+      - /dev/dri/renderD128
+      - /dev/kfd

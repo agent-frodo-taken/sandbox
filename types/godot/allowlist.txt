@@ -1,0 +1,2 @@
+godotengine.org
+docs.godotengine.org

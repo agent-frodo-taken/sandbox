@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(godot *)",
+      "Bash(grim *)",
+      "WebFetch(domain:docs.godotengine.org)",
+      "WebFetch(domain:godotengine.org)"
+    ]
+  }
+}

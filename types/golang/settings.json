@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(go *)",
+      "Bash(gofmt *)",
+      "Bash(goimports *)",
+      "Bash(gopls *)",
+      "Bash(golangci-lint *)",
+      "Bash(staticcheck *)",
+      "Bash(govulncheck *)",
+      "Bash(dlv *)",
+      "WebFetch(domain:pkg.go.dev)",
+      "WebFetch(domain:go.dev)"
+    ]
+  }
+}

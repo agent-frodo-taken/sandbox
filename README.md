@@ -1,74 +1,127 @@
 # agent-sandbox
 
-Claude Code as a Remote Control server (drive it from claude.ai/code or the
-Claude app), in a container that is the agent's whole world:
+Runs Claude Code agents as Remote Control servers that you drive from
+claude.ai/code or the Claude app. Each agent is an **instance** with its own
+**type** (golang, python, godot) and machine size, in a container that is its
+whole world:
 
-- **One shared folder.** `./workspace` (or `AGENTBOX_WORKSPACE` in `.env`) is
-  mounted at `/workspace`. You and the agent both read and write it, and files
-  the agent creates are owned by you. Nothing else from your machine is visible.
-- **Its own system.** Tools come from `image/Dockerfile`. The image is
-  read-only at runtime; the agent's login, config and caches live in the `home`
-  volume, which you never need to touch.
-- **Allowlisted network.** The agent's network has no route out. Its only way
-  to the internet is a proxy that allows the hosts in `policy/allowlist.txt`.
-- **Fixed permissions.** `policy/managed-settings.json` is mounted read-only as
-  Claude's managed settings, and only its permission rules apply. The agent
-  can't widen its own permissions by editing settings in the workspace.
-- **Limits.** 4 CPUs, 4 GB memory, 2048 processes, no extra privileges.
-- **GPU and screen.** The AMD GPU is passed through (`/dev/dri/renderD128`,
-  `/dev/kfd`). The agent has its own headless Wayland display (1920x1080, with
-  Xwayland) and takes screenshots with `grim`. It never sees your desktop.
+- **One shared folder.** `workspaces/<name>/` is mounted at `/work/<name>`. You
+  and the agent both read and write it, and files the agent creates are owned
+  by you. Nothing else from your machine is visible, including other
+  instances' workspaces.
+- **Its own system and disk.** Tools come from its type's image, which is
+  read-only at runtime. Its login, config and caches live in the volume
+  `agentbox-<name>-home`, kept across restarts and rebuilds.
+- **Allowlisted network.** Each instance has its own networks and proxy. The
+  agent's network has no route out; the proxy allows only the base hosts plus
+  its type's. Instances can't reach each other.
+- **Fixed permissions.** Claude's managed settings (base plus type rules) are
+  mounted read-only, and only their permission rules apply. The agent can't
+  widen its own permissions.
+- **Its own size.** CPUs, memory and GPU per instance; 4096 processes; no
+  extra privileges.
+- **A screen.** Every agent has its own headless Wayland display (1920x1080,
+  with Xwayland) and takes screenshots with `grim`. It never sees your desktop.
+
+In claude.ai each instance appears under its name, as a separate environment.
 
 Needs rootless Docker with Compose, and a claude.ai Pro, Max, Ultra, Team or
-Enterprise plan (Remote Control doesn't work with API keys). Under rootless Docker, root in the
-container is your own user on the host, with no extra rights.
+Enterprise plan (Remote Control doesn't work with API keys). Under rootless
+Docker, root in a container is your own user on the host, with no extra rights.
 
-## Use
+## Instances
+
+`instances.conf` lists them, one per line:
+
+```
+# name        type     cpus  memory  gpu
+go-1          golang   4     6g      no
+py-1          python   2     4g      no
+godot-1       godot    4     8g      yes
+```
+
+To add one, add a line and run `./box up <name>`, then `./box login <name>`.
+Each instance signs in separately, so instances share nothing.
+
+The name owns the instance's disks: as long as a name stays the same, it keeps
+its workspace and login, even after its line is removed and added back.
+`./box status` lists leftovers whose line is gone; `./box rm <name>` deletes
+the home volume (the workspace folder is always kept).
+
+## Commands
 
 | Command | What it does |
 | --- | --- |
-| `make up` | Build the images if needed, start everything, and wait until the agent is up |
-| `make login` | Sign in with your claude.ai account; run it again when the login expires |
-| `make setup` | Run the agent in this terminal to answer first-run prompts; Ctrl-C hands over |
-| `make status` / `make logs` | Containers and the agent's state (see below) / follow the agent's output |
-| `make check` | Prove the box holds: files, network, settings, limits, GPU, display |
-| `make denied` | Hosts the proxy refused, with counts |
-| `make allow` | Apply edits to `policy/allowlist.txt`; restarts only the proxy, so sessions stay up |
-| `make restart` / `make down` | Restart the agent / stop everything |
-| `make shell` | A shell in the agent's container |
+| `./box up [name...]` | Build images if needed, start, and wait until each agent is up |
+| `./box status` | Every instance with its type, size and state |
+| `./box login <name>` | Sign in with your claude.ai account; again when the login expires |
+| `./box logs <name>` / `./box shell <name>` | Follow the agent's output / a shell in its container |
+| `./box allow [name...]` | Apply edits to allowlists and settings; restarts only the proxy, sessions stay up |
+| `./box denied <name>` | Hosts the instance's proxy refused, with counts |
+| `./box check [name...]` | Prove each box holds (see Testing) |
+| `./box build [type...]` | Rebuild images from scratch for a new Claude Code or OS updates; `./box up` then moves instances onto them |
+| `./box down [name...]` | Stop instances; disks and logins are kept |
+| `./box rm <name>` | Delete an instance's containers and home volume (asks first) |
+| `./box setup <name>` | Run the agent in your terminal, if it ever stops at a prompt |
 
-First time: `make up`, then `make login`. Claude's two first-run questions
-(trust the workspace, enable Remote Control) are answered at startup; if it
-ever stops at another prompt, `make setup` runs it in your terminal once.
+Commands that take names act on every instance when given none.
+
+## Types
+
+A type is a folder in `types/`:
+
+| File | What it is |
+| --- | --- |
+| `Dockerfile` | `FROM agentbox-base`, plus the type's tools |
+| `allowlist.txt` | Hosts the type needs, on top of `base/allowlist.txt` |
+| `settings.json` | Claude permission rules, on top of `base/settings.json` |
+| `check.sh` | Checks that the tools work, run by `./box check` |
+
+To add a type, copy a folder and edit it.
 
 ## Health
 
-A supervisor in the container (`image/agent-start`) tracks the agent, and the
-container is `healthy` only while Remote Control is up. `make status` shows
+A supervisor in each container (`base/agent-start`) tracks the agent, and the
+container is `healthy` only while Remote Control is up. `./box status` shows
 the state:
 
 | State | Meaning | What happens |
 | --- | --- | --- |
 | `starting` | Waiting for the session link | Up to 2 minutes |
 | `ready` | Remote Control is up | |
-| `stuck` | No session link within 2 minutes (a prompt, or a hang) | The agent is stopped and Docker restarts it |
-| `needs-login` | The agent stopped and isn't logged in | It waits, without a restart loop, until `make login` |
+| `stuck` | No session link within 2 minutes | The agent is stopped and Docker restarts it |
+| `needs-login` | The agent stopped and isn't logged in | It waits, without a restart loop, until `./box login` |
 | `exited` | The agent stopped for another reason | Docker restarts it |
 
 Only the session link (`https://claude.ai/code?...`) counts as up, not the
-intro text that also mentions claude.ai/code.
+intro text that also mentions claude.ai/code. Claude's first-run questions
+(trust the workspace, enable Remote Control) are answered at startup.
 
-Containers come back after a reboot as long as your rootless Docker service
-starts at boot (`loginctl enable-linger $USER`).
+Instances come back after a reboot as long as rootless Docker starts at boot
+(`loginctl enable-linger $USER`).
 
 ## Changing things
 
 | To change | Edit | Then |
 | --- | --- | --- |
-| Allowed hosts | `policy/allowlist.txt` (`host` exact, `.host` includes subdomains) | `make allow` |
-| Claude permissions | `policy/managed-settings.json` | nothing, Claude reloads it |
-| Tools, Claude or Go version | `image/Dockerfile` | `make up` |
-| Limits, devices, shared folder | `compose.yaml` | `make up` |
+| Instances, sizes, GPU | `instances.conf` | `./box up` |
+| Allowed hosts | `base/allowlist.txt` or `types/<type>/allowlist.txt` (`host` exact, `.host` includes subdomains) | `./box allow` |
+| Claude permissions | `base/settings.json` or `types/<type>/settings.json` | `./box allow` |
+| Tools | `types/<type>/Dockerfile` (or `base/Dockerfile` for all) | `./box up` |
 
-Run `make check` after any change. Besides the containment checks, it runs
-the supervisor against fake agents to test each health state.
+## Testing
+
+`./box check [name...]` runs, for each instance, a fresh container with the
+instance's exact configuration and checks:
+
+- **Files:** the host home and other workspaces are invisible, only the
+  expected folders are mounted, system files and settings are read-only, and
+  files the agent writes are yours on the host
+- **Network:** every allowed host connects through the proxy, `example.org` is
+  refused, and direct connections go nowhere
+- **Isolation:** the instance can't reach any other running instance
+- **Limits:** CPU, memory and process limits match `instances.conf`, and
+  mounting fails
+- **GPU:** usable with gpu=yes, absent with gpu=no
+- **Display and tools:** screenshots work, Claude runs, and the type's tools run
+- **Health:** each supervisor state, against fake agents

@@ -1,0 +1,247 @@
+#!/bin/bash
+# box: run the Claude agent instances defined in instances.conf.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+
+usage() {
+    cat <<'EOF'
+Usage: ./box <command> [name...]
+
+Instances are the lines of instances.conf. Commands that take names act on
+all instances when none are given.
+
+  up [name...]       Build images if needed, start, and wait until each is up
+  down [name...]     Stop and remove containers; disks and login are kept
+  status             Every instance: type, size, and what its agent is doing
+  login <name>       Sign the instance in with your claude.ai account
+  setup <name>       Run the agent in this terminal to answer a prompt
+  logs <name>        Follow the agent's output
+  shell <name>       A shell in the instance's agent container
+  allow [name...]    Apply edits to allowlists and settings (sessions stay up)
+  denied <name>      Hosts the instance's proxy refused
+  check [name...]    Prove each box holds: files, network, isolation, limits, health
+  build [type...]    Rebuild images from scratch (new Claude Code, OS updates);
+                     then ./box up moves instances onto them
+  rm <name>          Delete an instance's containers and home volume (asks first);
+                     its workspace folder is kept
+EOF
+}
+
+die() { echo "box: $*" >&2; exit 1; }
+
+# The instances: "name type cpus memory gpu" lines.
+instances() { grep -vE '^[[:space:]]*(#|$)' instances.conf | awk '{print $1, $2, $3, $4, $5}'; }
+names() { instances | awk '{print $1}'; }
+
+# load <name>: sets the variables compose.yaml needs, and COMPOSE_FILE so that
+# plain `docker compose` acts on this instance's project.
+load() {
+    local line
+    line=$(instances | awk -v n="$1" '$1 == n')
+    [ -n "$line" ] || die "no instance named '$1' in instances.conf"
+    read -r NAME TYPE CPUS MEMORY GPU <<<"$line"
+    [[ $NAME =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "$NAME: use lowercase letters, digits and dashes"
+    [ -f "types/$TYPE/Dockerfile" ] || die "$NAME: unknown type '$TYPE' (no types/$TYPE/Dockerfile)"
+    [[ $CPUS =~ ^[0-9.]+$ ]] || die "$NAME: cpus must be a number, not '$CPUS'"
+    [[ $MEMORY =~ ^[0-9]+[kmg]$ ]] || die "$NAME: memory must look like 4g or 512m, not '$MEMORY'"
+    case $GPU in yes | no) ;; *) die "$NAME: gpu must be yes or no, not '$GPU'" ;; esac
+    COMPOSE_FILE=compose.yaml
+    [ "$GPU" = no ] || COMPOSE_FILE+=:compose.gpu.yaml
+    export NAME TYPE CPUS MEMORY GPU COMPOSE_FILE
+}
+
+# The instance's policy: base plus its type, merged into .state/<name>/.
+# Written in place, so running containers see the change through their mounts.
+write_policy() {
+    mkdir -p ".state/$NAME" "workspaces/$NAME"
+    local hosts settings
+    hosts=$(cat base/allowlist.txt "types/$TYPE/allowlist.txt" 2>/dev/null | grep -vE '^[[:space:]]*(#|$)' | sort -u)
+    settings=$(jq -s '
+        reduce .[] as $s ({};
+            . * ($s | del(.permissions.allow, .permissions.deny))
+            | .permissions.allow += ($s.permissions.allow // [])
+            | .permissions.deny += ($s.permissions.deny // []))
+        | .permissions.allow |= unique | .permissions.deny |= unique' \
+        base/settings.json $(ls "types/$TYPE/settings.json" 2>/dev/null))
+    printf '%s\n' "$hosts" >".state/$NAME/allowlist.txt"
+    printf '%s\n' "$settings" >".state/$NAME/managed-settings.json"
+}
+
+# build_images [--fresh] type...
+build_images() {
+    local fresh=()
+    if [ "${1:-}" = --fresh ]; then fresh=(--pull --no-cache); shift; fi
+    echo "==> Building images: base proxy $*"
+    docker build -q "${fresh[@]}" -t agentbox-base base >/dev/null
+    docker build -q "${fresh[@]}" -t agentbox-proxy proxy >/dev/null
+    local t
+    for t in "$@"; do
+        docker build -q -t "agentbox-$t" "types/$t" >/dev/null
+    done
+}
+
+agent_state() { docker compose exec -T agent cat /tmp/agent.state 2>/dev/null || echo "not running"; }
+
+# Wait until the loaded instance's agent is up, or needs a login.
+wait_ready() {
+    local deadline=$((SECONDS + 180)) state
+    while :; do
+        state=$(agent_state)
+        case $state in
+            ready) echo "    $NAME: ready"; return 0 ;;
+            needs-login*) echo "    $NAME: not logged in yet; run: ./box login $NAME"; return 0 ;;
+        esac
+        if ((SECONDS >= deadline)); then
+            echo "    $NAME: $state, gave up waiting; see ./box logs $NAME"
+            return 1
+        fi
+        sleep 2
+    done
+}
+
+types_of() {
+    local n
+    for n in "$@"; do load "$n"; echo "$TYPE"; done | sort -u
+}
+
+cmd_up() {
+    local n failed=0
+    # shellcheck disable=SC2046
+    build_images $(types_of "$@")
+    for n in "$@"; do
+        load "$n"
+        write_policy
+        echo "==> Starting $n ($TYPE, $CPUS cpus, $MEMORY, gpu $GPU)"
+        docker compose up -d --remove-orphans 2>&1 | grep -vE '^ (Container|Network|Volume) .* (Running|Creating|Created|Starting|Started|Healthy|Waiting) ?$' || true
+    done
+    echo "==> Waiting for the agents"
+    for n in "$@"; do
+        load "$n"
+        wait_ready || failed=1
+    done
+    return "$failed"
+}
+
+cmd_down() {
+    local n
+    for n in "$@"; do
+        load "$n"
+        docker compose down
+    done
+}
+
+cmd_status() {
+    local fmt="%-14s %-8s %5s %7s %4s  %s\n" n known running p
+    # shellcheck disable=SC2059
+    printf "$fmt" NAME TYPE CPUS MEMORY GPU STATE
+    for n in $(names); do
+        load "$n"
+        # shellcheck disable=SC2059
+        printf "$fmt" "$NAME" "$TYPE" "$CPUS" "$MEMORY" "$GPU" "$(agent_state)"
+    done
+    # Instances with containers or disks but no line in instances.conf.
+    known=" $(names | tr '\n' ' ')"
+    running=$( (docker compose ls -a --format json | jq -r '.[].Name'; docker volume ls -q) |
+        sed -nE 's/^agentbox-([a-z0-9-]+)(-home)?$/\1/p' | sed -E 's/-home$//' | sort -u)
+    for p in $running; do
+        [[ $known == *" $p "* ]] && continue
+        echo "$p: not in instances.conf, but has containers or a home volume (./box rm $p deletes them)"
+    done
+}
+
+cmd_login() {
+    load "$1"
+    write_policy
+    docker compose up -d proxy
+    docker compose stop agent
+    docker compose run --rm agent claude auth login
+    docker compose run --rm agent claude auth status --text
+    docker compose up -d agent
+    wait_ready
+}
+
+cmd_setup() {
+    load "$1"
+    write_policy
+    docker compose up -d proxy
+    docker compose stop agent
+    docker compose run --rm agent claude remote-control --name "$NAME" --permission-mode dontAsk || true
+    docker compose up -d agent
+    wait_ready
+}
+
+cmd_allow() {
+    local n
+    for n in "$@"; do
+        load "$n"
+        write_policy
+        echo "==> $n: $(wc -l <".state/$n/allowlist.txt") allowed hosts, $(jq '.permissions.allow | length' ".state/$n/managed-settings.json") permission rules"
+        # Squid reads the allowlist at start; Claude reloads its settings itself.
+        docker compose ps -q proxy | grep -q . && docker compose restart proxy
+    done
+}
+
+cmd_denied() {
+    load "$1"
+    docker compose exec -T -u squid proxy cat /var/log/squid/access.log |
+        awk '$4 ~ /DENIED/ {print $6}' | sort | uniq -c | sort -rn
+}
+
+# The inner-network address of every other running instance's proxy, as
+# name=ip, for the isolation checks.
+other_proxies() {
+    local p
+    for p in $(docker compose ls --format json | jq -r '.[].Name' | grep '^agentbox-'); do
+        [ "$p" = "agentbox-$NAME" ] && continue
+        docker inspect -f "{{with index .NetworkSettings.Networks \"${p}_inner\"}}${p#agentbox-}={{.IPAddress}}{{end}}" "$p-proxy-1" 2>/dev/null || true
+    done | tr '\n' ' '
+}
+
+cmd_check() {
+    local n failed=0
+    # shellcheck disable=SC2046
+    build_images $(types_of "$@")
+    for n in "$@"; do
+        load "$n"
+        write_policy
+        echo "==> Checking $n"
+        OTHER_PROXIES=$(other_proxies) ./check.sh || failed=1
+    done
+    return "$failed"
+}
+
+cmd_build() {
+    local types=("$@")
+    [ ${#types[@]} -gt 0 ] || mapfile -t types < <(ls types)
+    build_images --fresh "${types[@]}"
+    echo "==> Done. Run ./box up to move instances onto the new images."
+}
+
+cmd_rm() {
+    local name=$1 answer
+    [[ $name =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "bad name '$name'"
+    read -r -p "Delete $name's containers and home volume (its login and config)? workspaces/$name is kept. Type the name to confirm: " answer
+    [ "$answer" = "$name" ] || die "not confirmed"
+    docker compose -p "agentbox-$name" down --remove-orphans
+    docker volume rm "agentbox-$name-home" 2>/dev/null || true
+    rm -rf ".state/$name"
+}
+
+command=${1:-help}
+shift || true
+case $command in
+    up | down | allow | check)
+        [ $# -gt 0 ] || set -- $(names)
+        "cmd_$command" "$@" ;;
+    login | setup | logs | shell | denied | rm)
+        [ $# -eq 1 ] || die "usage: ./box $command <name>"
+        case $command in
+            logs) load "$1"; exec docker compose logs -f agent ;;
+            shell) load "$1"; exec docker compose exec agent bash ;;
+            *) "cmd_$command" "$1" ;;
+        esac ;;
+    status) cmd_status ;;
+    build) cmd_build "$@" ;;
+    help | -h | --help) usage ;;
+    *) usage >&2; exit 2 ;;
+esac

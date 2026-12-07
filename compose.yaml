@@ -1,39 +1,39 @@
-# agentbox: Claude Code as a Remote Control server, in a container whose only
-# link to your machine is the workspace folder, and whose only way to the
-# internet is an allowlist proxy. Run it with the Makefile next to this file.
-name: agentbox
+# One agent instance. ./box runs this file once per line of instances.conf,
+# as its own Compose project (agentbox-<name>), so instances share nothing:
+# each has its own networks, proxy, home volume and workspace folder.
+#
+# Set by ./box: NAME, TYPE, CPUS, MEMORY. Add compose.gpu.yaml for gpu=yes.
+name: agentbox-${NAME:?run this through ./box}
 
 services:
   agent:
-    build: ./image
+    image: agentbox-${TYPE:?}
+    pull_policy: never
     init: true
     restart: unless-stopped
     depends_on: [proxy]
-    command: [claude, remote-control, --name, agentbox, --permission-mode, dontAsk]
+    # The name shown in claude.ai and the Claude app.
+    command: [claude, remote-control, --name, "${NAME}", --permission-mode, dontAsk]
+    working_dir: /work/${NAME}
 
-    # Files: the image is read-only; writable are the shared workspace, the
-    # agent's home (its login, config and caches) and scratch space.
+    # Files: the image is read-only; writable are this instance's workspace,
+    # its home (login, config, caches) and scratch space.
     read_only: true
     tmpfs: [/tmp, /run, /var/tmp]
     volumes:
-      - ${AGENTBOX_WORKSPACE:-./workspace}:/workspace
+      - ./workspaces/${NAME}:/work/${NAME}
       - home:/root
-      - ./policy/managed-settings.json:/etc/claude-code/managed-settings.json:ro
+      - ./.state/${NAME}/managed-settings.json:/etc/claude-code/managed-settings.json:ro
 
-    # Resources.
-    mem_limit: 4g
-    cpus: 4
-    pids_limit: 2048
+    # Machine size, from instances.conf.
+    cpus: ${CPUS:?}
+    mem_limit: ${MEMORY:?}
+    pids_limit: 4096
 
     # Root inside is your own user outside (rootless Docker), so files it
     # writes in the workspace are yours. It gets no extra privileges.
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-
-    # GPU (AMD): render node for graphics and video, kfd for ROCm compute.
-    devices:
-      - /dev/dri/renderD128
-      - /dev/kfd
 
     networks: [inner]
     environment:
@@ -43,6 +43,8 @@ services:
       http_proxy: http://proxy:8888
       NO_PROXY: localhost,127.0.0.1
       no_proxy: localhost,127.0.0.1
+      AGENTBOX_SUPERVISE: "1"
+      AGENTBOX_NAME: ${NAME}
       DISABLE_AUTOUPDATER: "1"
       DISABLE_TELEMETRY: "1"
       DISABLE_ERROR_REPORTING: "1"
@@ -50,8 +52,7 @@ services:
       WAYLAND_DISPLAY: wayland-1
       DISPLAY: ":0"
 
-    # Healthy while Remote Control is up (see image/agent-start for the states).
-    # `make up` waits for this; `make status` shows the state.
+    # Healthy while Remote Control is up (see base/agent-start for the states).
     healthcheck:
       test: ["CMD", "agent-health"]
       interval: 30s
@@ -59,8 +60,11 @@ services:
       start_period: 150s
       start_interval: 5s
 
+  # The instance's only way out: allows the hosts in base/allowlist.txt plus
+  # types/<type>/allowlist.txt, refuses everything else.
   proxy:
-    build: ./proxy
+    image: agentbox-proxy
+    pull_policy: never
     restart: unless-stopped
     read_only: true
     tmpfs: [/tmp, /run, "/var/cache/squid:mode=1777", "/var/log/squid:mode=1777"]
@@ -68,7 +72,7 @@ services:
     cap_add: [SETUID, SETGID]  # to drop from root to the squid user
     security_opt: [no-new-privileges:true]
     volumes:
-      - ./policy/allowlist.txt:/etc/agentbox/allowlist.txt:ro
+      - ./.state/${NAME}/allowlist.txt:/etc/agentbox/allowlist.txt:ro
     networks: [inner, outer]
 
 networks:
@@ -78,4 +82,6 @@ networks:
   outer: {}
 
 volumes:
-  home: {}
+  # Kept across restarts, rebuilds and `./box down`; removed only by `./box rm`.
+  home:
+    name: agentbox-${NAME}-home

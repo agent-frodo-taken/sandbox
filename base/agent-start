@@ -13,6 +13,9 @@
 #                (no restart loop) until `make login`
 #   exited       the agent stopped for another reason: the container exits
 #                with its code, so Docker restarts it
+#
+# Supervision is on only with AGENTBOX_SUPERVISE=1, which the agent service
+# sets; other runs (./box check, login, setup) just prepare and run.
 set -uo pipefail
 
 state_file=/tmp/agent.state
@@ -29,16 +32,18 @@ chmod 700 "$XDG_RUNTIME_DIR"
 
 # A virtual screen only the agent sees. Apps it starts use $WAYLAND_DISPLAY
 # (or Xwayland via $DISPLAY); `grim` takes screenshots.
-WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
-    sway --unsupported-gpu -c /etc/agentbox/sway.conf >/tmp/sway.log 2>&1 &
+if ! pgrep -x sway >/dev/null; then
+    WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
+        sway --unsupported-gpu -c /etc/agentbox/sway.conf >/tmp/sway.log 2>&1 &
+fi
 
 # Answer Claude's two first-run questions up front, since the service has no
-# terminal: trust /workspace, and "Enable Remote Control? y". Both are stored
-# in ~/.claude.json, in the agent's home volume.
+# terminal: trust the working folder (the workspace), and "Enable Remote
+# Control? y". Both are stored in ~/.claude.json, in the agent's home volume.
 cfg="$HOME/.claude.json"
 [ -s "$cfg" ] || echo '{}' >"$cfg"
 tmp=$(mktemp)
-if jq '.projects["/workspace"].hasTrustDialogAccepted = true | .remoteDialogSeen = true' "$cfg" >"$tmp"; then
+if jq --arg dir "$PWD" '.projects[$dir].hasTrustDialogAccepted = true | .remoteDialogSeen = true' "$cfg" >"$tmp"; then
     cat "$tmp" >"$cfg"
 fi
 rm -f "$tmp"
@@ -46,8 +51,7 @@ rm -f "$tmp"
 if [ "$#" -eq 0 ]; then
     exec bash
 fi
-# Interactive runs (make login, make setup, make shell) get the terminal as is.
-if [ -t 0 ]; then
+if [ "${AGENTBOX_SUPERVISE:-0}" != 1 ] || [ -t 0 ]; then
     exec "$@"
 fi
 
@@ -98,7 +102,7 @@ status=$?
 
 [ "$stopping" = 1 ] && exit 0
 if ! $auth_check >/dev/null 2>&1; then
-    hold "needs-login: run make login"
+    hold "needs-login: run ./box login ${AGENTBOX_NAME:-<name>}"
 fi
 set_state "exited: code $status, restarting"
 exit "$status"
