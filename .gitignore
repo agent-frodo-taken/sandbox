@@ -1,2 +1,3 @@
-# sbxctl build output
-/bin/
+# Shared folder between you and the agent, and local overrides
+/workspace/
+/.env

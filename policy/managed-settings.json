@@ -1,4 +1,6 @@
 {
+  "allowManagedPermissionRulesOnly": true,
+  "allowManagedHooksOnly": true,
   "permissions": {
     "defaultMode": "dontAsk",
     "disableBypassPermissionsMode": "disable",
@@ -8,7 +10,6 @@
       "Write",
       "Glob",
       "Grep",
-
       "Bash(go *)",
       "Bash(gofmt *)",
       "Bash(goimports *)",
@@ -18,7 +19,6 @@
       "Bash(govulncheck *)",
       "Bash(dlv *)",
       "Bash(make *)",
-
       "Bash(git status *)",
       "Bash(git diff *)",
       "Bash(git log *)",
@@ -44,7 +44,6 @@
       "Bash(git checkout *)",
       "Bash(git worktree *)",
       "Bash(git clone https://github.com/*)",
-
       "Bash(ls *)",
       "Bash(pwd)",
       "Bash(cat *)",
@@ -70,7 +69,6 @@
       "Bash(touch *)",
       "Bash(cp *)",
       "Bash(mv *)",
-
       "WebFetch(domain:github.com)",
       "WebFetch(domain:raw.githubusercontent.com)",
       "WebFetch(domain:pkg.go.dev)",

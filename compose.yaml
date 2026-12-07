@@ -1,0 +1,81 @@
+# agentbox: Claude Code as a Remote Control server, in a container whose only
+# link to your machine is the workspace folder, and whose only way to the
+# internet is an allowlist proxy. Run it with the Makefile next to this file.
+name: agentbox
+
+services:
+  agent:
+    build: ./image
+    init: true
+    restart: unless-stopped
+    depends_on: [proxy]
+    command: [claude, remote-control, --name, agentbox, --permission-mode, dontAsk]
+
+    # Files: the image is read-only; writable are the shared workspace, the
+    # agent's home (its login, config and caches) and scratch space.
+    read_only: true
+    tmpfs: [/tmp, /run, /var/tmp]
+    volumes:
+      - ${AGENTBOX_WORKSPACE:-./workspace}:/workspace
+      - home:/root
+      - ./policy/managed-settings.json:/etc/claude-code/managed-settings.json:ro
+
+    # Resources.
+    mem_limit: 4g
+    cpus: 4
+    pids_limit: 2048
+
+    # Root inside is your own user outside (rootless Docker), so files it
+    # writes in the workspace are yours. It gets no extra privileges.
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+    # GPU (AMD): render node for graphics and video, kfd for ROCm compute.
+    devices:
+      - /dev/dri/renderD128
+      - /dev/kfd
+
+    networks: [inner]
+    environment:
+      HTTPS_PROXY: http://proxy:8888
+      HTTP_PROXY: http://proxy:8888
+      https_proxy: http://proxy:8888
+      http_proxy: http://proxy:8888
+      NO_PROXY: localhost,127.0.0.1
+      no_proxy: localhost,127.0.0.1
+      DISABLE_AUTOUPDATER: "1"
+      DISABLE_TELEMETRY: "1"
+      DISABLE_ERROR_REPORTING: "1"
+      XDG_RUNTIME_DIR: /run/agent
+      WAYLAND_DISPLAY: wayland-1
+      DISPLAY: ":0"
+
+    # Healthy while Remote Control is up (see image/agent-start for the states).
+    # `make up` waits for this; `make status` shows the state.
+    healthcheck:
+      test: ["CMD", "agent-health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 150s
+      start_interval: 5s
+
+  proxy:
+    build: ./proxy
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp, /run, "/var/cache/squid:mode=1777", "/var/log/squid:mode=1777"]
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID]  # to drop from root to the squid user
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ./policy/allowlist.txt:/etc/agentbox/allowlist.txt:ro
+    networks: [inner, outer]
+
+networks:
+  # No route to the outside: the proxy is the only thing the agent can reach.
+  inner:
+    internal: true
+  outer: {}
+
+volumes:
+  home: {}

@@ -1,0 +1,6 @@
+#!/bin/bash
+# Docker health check: healthy only while the agent is up and running.
+# Prints the supervisor's state (see agent-start), which `make status` shows.
+state=$(cat /tmp/agent.state 2>/dev/null || echo "no state yet")
+echo "$state"
+[ "$state" = ready ] && kill -0 "$(cat /tmp/agent.pid 2>/dev/null)" 2>/dev/null
