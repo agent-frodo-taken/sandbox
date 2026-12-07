@@ -1,0 +1,104 @@
+#!/bin/bash
+# Entrypoint and supervisor for the agent.
+#
+# Prepares the container (headless display, Claude's first-run answers), runs
+# the given command, and keeps its state in /tmp/agent.state for the health
+# check (agent-health):
+#
+#   starting     waiting for the Remote Control session link
+#   ready        the link appeared and the agent is running
+#   stuck        no link within AGENTBOX_READY_TIMEOUT seconds: the agent is
+#                stopped and the container exits, so Docker restarts it
+#   needs-login  the agent stopped and is not logged in: the container waits
+#                (no restart loop) until `make login`
+#   exited       the agent stopped for another reason: the container exits
+#                with its code, so Docker restarts it
+set -uo pipefail
+
+state_file=/tmp/agent.state
+log=/tmp/agent.log
+ready_regex=${AGENTBOX_READY_REGEX:-'https://claude\.ai/code[?/]'}
+ready_timeout=${AGENTBOX_READY_TIMEOUT:-120}
+auth_check=${AGENTBOX_AUTH_CHECK:-claude auth status --text}
+
+say() { echo "agentbox: $*" >&2; }
+set_state() { echo "$*" >"$state_file"; say "$*"; }
+
+mkdir -p "$XDG_RUNTIME_DIR"
+chmod 700 "$XDG_RUNTIME_DIR"
+
+# A virtual screen only the agent sees. Apps it starts use $WAYLAND_DISPLAY
+# (or Xwayland via $DISPLAY); `grim` takes screenshots.
+WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
+    sway --unsupported-gpu -c /etc/agentbox/sway.conf >/tmp/sway.log 2>&1 &
+
+# Answer Claude's two first-run questions up front, since the service has no
+# terminal: trust /workspace, and "Enable Remote Control? y". Both are stored
+# in ~/.claude.json, in the agent's home volume.
+cfg="$HOME/.claude.json"
+[ -s "$cfg" ] || echo '{}' >"$cfg"
+tmp=$(mktemp)
+if jq '.projects["/workspace"].hasTrustDialogAccepted = true | .remoteDialogSeen = true' "$cfg" >"$tmp"; then
+    cat "$tmp" >"$cfg"
+fi
+rm -f "$tmp"
+
+if [ "$#" -eq 0 ]; then
+    exec bash
+fi
+# Interactive runs (make login, make setup, make shell) get the terminal as is.
+if [ -t 0 ]; then
+    exec "$@"
+fi
+
+stopping=0
+pid=
+on_stop() {
+    stopping=1
+    [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null
+}
+trap on_stop TERM INT
+
+# Wait until told to stop, without restarting anything.
+hold() {
+    set_state "$1"
+    while [ "$stopping" = 0 ]; do
+        sleep 5 &
+        wait $!
+    done
+    exit 0
+}
+
+set_state starting
+: >"$log"
+"$@" > >(tee -a "$log") 2>&1 &
+pid=$!
+echo "$pid" >/tmp/agent.pid
+
+state=starting
+elapsed=0
+while kill -0 "$pid" 2>/dev/null; do
+    if [ "$state" = starting ]; then
+        if grep -qE "$ready_regex" "$log"; then
+            state=ready
+            set_state ready
+        elif [ "$elapsed" -ge "$ready_timeout" ]; then
+            set_state "stuck: no session link after ${ready_timeout}s, restarting"
+            kill -TERM "$pid" 2>/dev/null
+            wait "$pid"
+            exit 1
+        fi
+    fi
+    sleep 1 &
+    wait $!
+    elapsed=$((elapsed + 1))
+done
+wait "$pid"
+status=$?
+
+[ "$stopping" = 1 ] && exit 0
+if ! $auth_check >/dev/null 2>&1; then
+    hold "needs-login: run make login"
+fi
+set_state "exited: code $status, restarting"
+exit "$status"

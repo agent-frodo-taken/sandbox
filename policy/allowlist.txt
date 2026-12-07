@@ -1,0 +1,14 @@
+api.anthropic.com
+claude.ai
+claude.com
+platform.claude.com
+bridge.claudeusercontent.com
+mcp-proxy.anthropic.com
+github.com
+codeload.github.com
+raw.githubusercontent.com
+objects.githubusercontent.com
+proxy.golang.org
+sum.golang.org
+go.dev
+pkg.go.dev
