@@ -19,7 +19,8 @@ RUN curl -fsSL https://claude.ai/install.sh | bash -s -- "${CLAUDE_VERSION}" \
     && rm -rf /root/.local /root/.claude /root/.claude.json \
     && claude --version
 
-COPY agent-start agent-health /usr/local/bin/
+COPY agent-start agent-health git-credential-agentbox /usr/local/bin/
+COPY gitconfig /etc/gitconfig
 COPY sway.conf /etc/agentbox/sway.conf
 
 ENTRYPOINT ["/usr/local/bin/agent-start"]

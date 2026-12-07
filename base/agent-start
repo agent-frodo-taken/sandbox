@@ -10,7 +10,7 @@
 #   stuck        no link within AGENTBOX_READY_TIMEOUT seconds: the agent is
 #                stopped and the container exits, so Docker restarts it
 #   needs-login  the agent stopped and is not logged in: the container waits
-#                (no restart loop) until `make login`
+#                (no restart loop) until `./box login`
 #   exited       the agent stopped for another reason: the container exits
 #                with its code, so Docker restarts it
 #
@@ -47,6 +47,12 @@ if jq --arg dir "$PWD" '.projects[$dir].hasTrustDialogAccepted = true | .remoteD
     cat "$tmp" >"$cfg"
 fi
 rm -f "$tmp"
+
+# A git identity for the agent's commits, until it (or you) sets another.
+if [ -n "${AGENTBOX_NAME:-}" ] && ! git config --global user.name >/dev/null; then
+    git config --global user.name "$AGENTBOX_NAME (agentbox)"
+    git config --global user.email "$AGENTBOX_NAME@agentbox.invalid"
+fi
 
 if [ "$#" -eq 0 ]; then
     exec bash

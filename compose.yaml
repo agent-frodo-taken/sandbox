@@ -2,7 +2,7 @@
 # as its own Compose project (agentbox-<name>), so instances share nothing:
 # each has its own networks, proxy, home volume and workspace folder.
 #
-# Set by ./box: NAME, TYPE, CPUS, MEMORY. Add compose.gpu.yaml for gpu=yes.
+# Set by ./box: NAME, TYPE, CPUS, MEMORY, SECRETS_DIR. Add compose.gpu.yaml for gpu=yes.
 name: agentbox-${NAME:?run this through ./box}
 
 services:
@@ -17,13 +17,16 @@ services:
     working_dir: /work/${NAME}
 
     # Files: the image is read-only; writable are this instance's workspace,
-    # its home (login, config, caches) and scratch space.
+    # its home (login, config, caches, skills it writes) and scratch space.
+    # Read-only: its managed Claude folder (settings, CLAUDE.md, rules, skills;
+    # assembled by ./box) and its secrets.
     read_only: true
     tmpfs: [/tmp, /run, /var/tmp]
     volumes:
       - ./workspaces/${NAME}:/work/${NAME}
       - home:/root
-      - ./.state/${NAME}/managed-settings.json:/etc/claude-code/managed-settings.json:ro
+      - ./.state/${NAME}/claude:/etc/claude-code:ro
+      - ${SECRETS_DIR:?}:/run/secrets:ro
 
     # Machine size, from instances.conf.
     cpus: ${CPUS:?}

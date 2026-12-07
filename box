@@ -16,8 +16,17 @@ all instances when none are given.
   login <name>       Sign the instance in with your claude.ai account
   setup <name>       Run the agent in this terminal to answer a prompt
   logs <name>        Follow the agent's output
+  config <name>      Print the instance's final compose configuration
   shell <name>       A shell in the instance's agent container
-  allow [name...]    Apply edits to allowlists and settings (sessions stay up)
+  allow [name...]    Apply edits to allowlists, settings, skills and rules
+                     (sessions stay up)
+  skills [name...]   Managed skills, and the ones each agent wrote itself,
+                     with what changed since you last looked
+  secret <name> [key [--rm]]
+                     Set a secret for an instance (prompts for the value), list
+                     its secrets, or delete one; e.g. github-token
+  vendor [--update]  Fetch the skills and rules in vendor.conf at their pinned
+                     commits, or move them to the newest commits
   denied <name>      Hosts the instance's proxy refused
   check [name...]    Prove each box holds: files, network, isolation, limits, health
   build [type...]    Rebuild images from scratch (new Claude Code, OS updates);
@@ -45,26 +54,62 @@ load() {
     [[ $CPUS =~ ^[0-9.]+$ ]] || die "$NAME: cpus must be a number, not '$CPUS'"
     [[ $MEMORY =~ ^[0-9]+[kmg]$ ]] || die "$NAME: memory must look like 4g or 512m, not '$MEMORY'"
     case $GPU in yes | no) ;; *) die "$NAME: gpu must be yes or no, not '$GPU'" ;; esac
+    SECRETS_DIR=${AGENTBOX_SECRETS:-$HOME/.config/agentbox/secrets}/$NAME
     COMPOSE_FILE=compose.yaml
     [ "$GPU" = no ] || COMPOSE_FILE+=:compose.gpu.yaml
-    export NAME TYPE CPUS MEMORY GPU COMPOSE_FILE
+    export NAME TYPE CPUS MEMORY GPU SECRETS_DIR COMPOSE_FILE
 }
 
-# The instance's policy: base plus its type, merged into .state/<name>/.
-# Written in place, so running containers see the change through their mounts.
+# The instance's managed Claude folder, mounted read-only at /etc/claude-code:
+# settings, CLAUDE.md, rules and skills, assembled from base/claude and
+# types/<type>/claude (the type wins for a rule or skill of the same name).
+# Plus the proxy's allowlist. Everything is updated in place, so running
+# containers see the change through their mounts.
 write_policy() {
-    mkdir -p ".state/$NAME" "workspaces/$NAME"
-    local hosts settings
-    hosts=$(cat base/allowlist.txt "types/$TYPE/allowlist.txt" 2>/dev/null | grep -vE '^[[:space:]]*(#|$)' | sort -u)
-    settings=$(jq -s '
+    local state=".state/$NAME" layer src f hosts
+    local new="$state/claude.new"
+    mkdir -p "$state/claude" "workspaces/$NAME"
+    mkdir -p -m 700 "$SECRETS_DIR" && chmod 700 "${SECRETS_DIR%/*}"
+    rm -rf "$new" "$state/managed-settings.json"
+    mkdir -p "$new/.claude/rules" "$new/.claude/skills"
+    declare -A origin=()
+    : >"$state/managed.txt"
+
+    # place <file or folder> <path in the managed folder> <layer>
+    place() {
+        if [ -n "${origin[$2]:-}" ]; then
+            echo "$2	$3	replaces ${origin[$2]}" >>"$state/managed.txt"
+        else
+            echo "$2	$3" >>"$state/managed.txt"
+        fi
+        origin[$2]=$3
+        rm -rf "${new:?}/$2"
+        cp -rL "$1" "$new/$2" # -L: a symlinked skill becomes a copy
+    }
+
+    local settings=()
+    for layer in base "types/$TYPE"; do
+        src=$layer/claude
+        [ -f "$src/settings.json" ] && settings+=("$src/settings.json")
+        if [ -f "$src/CLAUDE.md" ]; then
+            { [ -s "$new/CLAUDE.md" ] && echo; cat "$src/CLAUDE.md"; } >>"$new/CLAUDE.md"
+            echo "CLAUDE.md	$layer	appended" >>"$state/managed.txt"
+        fi
+        for f in "$src"/rules/*.md; do [ -f "$f" ] && place "$f" ".claude/rules/${f##*/}" "$layer"; done
+        for f in "$src"/skills/*/; do [ -f "$f/SKILL.md" ] && f=${f%/} && place "$f" ".claude/skills/${f##*/}" "$layer"; done
+    done
+    jq -s '
         reduce .[] as $s ({};
             . * ($s | del(.permissions.allow, .permissions.deny))
             | .permissions.allow += ($s.permissions.allow // [])
             | .permissions.deny += ($s.permissions.deny // []))
         | .permissions.allow |= unique | .permissions.deny |= unique' \
-        base/settings.json $(ls "types/$TYPE/settings.json" 2>/dev/null))
-    printf '%s\n' "$hosts" >".state/$NAME/allowlist.txt"
-    printf '%s\n' "$settings" >".state/$NAME/managed-settings.json"
+        "${settings[@]}" >"$new/managed-settings.json"
+    rsync -a --delete "$new/" "$state/claude/"
+    rm -rf "$new"
+
+    hosts=$(cat base/allowlist.txt "types/$TYPE/allowlist.txt" 2>/dev/null | grep -vE '^[[:space:]]*(#|$)' | sort -u)
+    printf '%s\n' "$hosts" >"$state/allowlist.txt"
 }
 
 # build_images [--fresh] type...
@@ -175,7 +220,7 @@ cmd_allow() {
     for n in "$@"; do
         load "$n"
         write_policy
-        echo "==> $n: $(wc -l <".state/$n/allowlist.txt") allowed hosts, $(jq '.permissions.allow | length' ".state/$n/managed-settings.json") permission rules"
+        echo "==> $n: $(wc -l <".state/$n/allowlist.txt") allowed hosts, $(jq '.permissions.allow | length' ".state/$n/claude/managed-settings.json") permission rules, $(grep -c '^.claude/skills/' ".state/$n/managed.txt") skills, $(grep -c '^.claude/rules/' ".state/$n/managed.txt") rules"
         # Squid reads the allowlist at start; Claude reloads its settings itself.
         docker compose ps -q proxy | grep -q . && docker compose restart proxy
     done
@@ -210,6 +255,121 @@ cmd_check() {
     return "$failed"
 }
 
+# skill_hashes <folder>: "name hash mtime" for each skill (a folder with a
+# SKILL.md) in it. The same code runs on the host and in a container.
+skill_hashes='
+    cd "$1" 2>/dev/null || exit 0
+    for d in */; do
+        d=${d%/}
+        [ -f "$d/SKILL.md" ] || continue
+        h=$(find "$d" -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-12)
+        t=$(find "$d" -type f -printf "%T@\n" | sort -n | tail -1 | cut -d. -f1)
+        echo "$d $h $t"
+    done'
+
+cmd_skills() {
+    local n fmt="    %-9s %-22s %-18s %s\n" line kind name hash time where was note dir
+    for n in "$@"; do
+        load "$n"
+        write_policy
+        echo "==> $n"
+        # shellcheck disable=SC2059
+        printf "$fmt" KIND SKILL FROM CHANGE
+        while IFS=$'\t' read -r name layer note; do
+            # shellcheck disable=SC2059
+            printf "$fmt" managed "${name#.claude/skills/}" "$layer" "${note:-}"
+        done < <(grep '^.claude/skills/' ".state/$n/managed.txt")
+
+        # Skills the agent wrote: personal ones in its home volume, and project
+        # ones in its workspace. Compared with what you saw last time.
+        {
+            if docker volume inspect "agentbox-$n-home" >/dev/null 2>&1; then
+                docker run --rm --network none --entrypoint bash -v "agentbox-$n-home:/h:ro" \
+                    agentbox-base -c "$skill_hashes" _ /h/.claude/skills | sed 's/^/own ~\/.claude\/skills /'
+            fi
+            while read -r dir; do
+                bash -c "$skill_hashes" _ "$dir" | sed "s|^|project ${dir#workspaces/$n/} |"
+            done < <(find "workspaces/$n" -type d -path '*/.claude/skills' -not -path '*/node_modules/*' 2>/dev/null)
+        } >".state/$n/skills.now"
+
+        while read -r kind where name hash time; do
+            was=$(awk -v w="$where" -v s="$name" '$2 == w && $3 == s {print $4}' ".state/$n/skills.seen" 2>/dev/null || true)
+            if [ -z "$was" ]; then note="new"
+            elif [ "$was" != "$hash" ]; then note="changed"
+            else note=""
+            fi
+            [ -n "$note" ] && note+=", $(date -d "@$time" '+%F %R')"
+            if [ "$kind" = own ] && [ -d ".state/$n/claude/.claude/skills/$name" ]; then
+                note+="${note:+; }managed $name wins over it"
+            fi
+            # shellcheck disable=SC2059
+            printf "$fmt" "$kind" "$name" "$where" "$note"
+        done <".state/$n/skills.now"
+        while read -r kind where name _; do
+            # shellcheck disable=SC2059
+            grep -q "^$kind $where $name " ".state/$n/skills.now" ||
+                printf "$fmt" "$kind" "$name" "$where" "removed"
+        done < <(cat ".state/$n/skills.seen" 2>/dev/null)
+        mv ".state/$n/skills.now" ".state/$n/skills.seen"
+    done
+}
+
+cmd_secret() {
+    local key=${2:-} value
+    load "$1"
+    if [ -z "$key" ]; then
+        ls -1 "$SECRETS_DIR" 2>/dev/null
+        return
+    fi
+    [[ $key =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "secret names use lowercase letters, digits and dashes"
+    mkdir -p -m 700 "$SECRETS_DIR" && chmod 700 "${SECRETS_DIR%/*}"
+    if [ "${3:-}" = --rm ]; then
+        rm -f "$SECRETS_DIR/$key"
+        echo "$NAME: removed $key"
+        return
+    fi
+    if [ -t 0 ]; then
+        read -r -s -p "Value for $NAME's $key (not shown): " value
+        echo
+    else
+        value=$(cat)
+    fi
+    [ -n "$value" ] || die "empty value, nothing saved"
+    (umask 077 && printf '%s\n' "$value" >"$SECRETS_DIR/$key")
+    echo "$NAME: saved $key; the agent reads it at /run/secrets/$key (no restart needed)"
+}
+
+cmd_vendor() {
+    local repo commit from to newest src tmp
+    tmp=$(mktemp -d)
+    # shellcheck disable=SC2064
+    trap "rm -rf '$tmp'" EXIT
+    if [ "${1:-}" = --update ]; then
+        for repo in $(grep -vE '^[[:space:]]*(#|$)' vendor.conf | awk '{print $1}' | sort -u); do
+            newest=$(git ls-remote "$repo" HEAD | cut -f1)
+            [[ $newest =~ ^[0-9a-f]{40}$ ]] || die "could not read the newest commit of $repo"
+            sed -i -E "s|^($repo[[:space:]]+)[0-9a-f]{40}|\1$newest|" vendor.conf
+            echo "==> $repo: ${newest:0:7}"
+        done
+    fi
+    while read -r repo commit from to; do
+        src="$tmp/$(echo "$repo $commit" | sha1sum | cut -c1-12)"
+        if [ ! -d "$src" ]; then
+            git init -q "$src"
+            git -C "$src" fetch -q --depth 1 "$repo" "$commit"
+            git -C "$src" checkout -q FETCH_HEAD
+        fi
+        [ -e "$src/$from" ] || die "$repo has no $from at ${commit:0:7}"
+        # Upstream files are data: no links that could pull in files from this machine.
+        [ -z "$(find "$src/$from" -type l)" ] || die "$repo: $from contains symlinks, refusing"
+        rm -rf "${to:?}"
+        mkdir -p "$(dirname "$to")"
+        cp -r "$src/$from" "$to"
+        echo "    $to <- ${repo#https://github.com/} $from @ ${commit:0:7}"
+    done < <(grep -vE '^[[:space:]]*(#|$)' vendor.conf)
+    echo "==> Review with git diff, then ./box allow to hand it to the instances"
+}
+
 cmd_build() {
     local types=("$@")
     [ ${#types[@]} -gt 0 ] || mapfile -t types < <(ls types)
@@ -230,16 +390,27 @@ cmd_rm() {
 command=${1:-help}
 shift || true
 case $command in
-    up | down | allow | check)
+    up | down | allow | check | skills)
         [ $# -gt 0 ] || set -- $(names)
         "cmd_$command" "$@" ;;
-    login | setup | logs | shell | denied | rm)
+    login | setup | logs | shell | denied | rm | config)
         [ $# -eq 1 ] || die "usage: ./box $command <name>"
         case $command in
             logs) load "$1"; exec docker compose logs -f agent ;;
             shell) load "$1"; exec docker compose exec agent bash ;;
+            config)
+                load "$1"
+                write_policy
+                docker compose config
+                echo "# Managed files in /etc/claude-code, and the layer each came from:"
+                sed 's/^/#   /; s/\t/  <- /; s/\t/  /' ".state/$1/managed.txt"
+                ;;
             *) "cmd_$command" "$1" ;;
         esac ;;
+    secret)
+        [ $# -ge 1 ] && [ $# -le 3 ] || die "usage: ./box secret <name> [key [--rm]]"
+        cmd_secret "$@" ;;
+    vendor) cmd_vendor "$@" ;;
     status) cmd_status ;;
     build) cmd_build "$@" ;;
     help | -h | --help) usage ;;

@@ -2,7 +2,7 @@
 # Checks that one instance's box holds, from inside a fresh agent container
 # with the same mounts, network, limits and devices as the running agent.
 # Run it through `./box check <name>`, which sets NAME, TYPE, CPUS, MEMORY, GPU,
-# COMPOSE_FILE and OTHER_PROXIES.
+# SECRETS_DIR, COMPOSE_FILE and OTHER_PROXIES.
 set -uo pipefail
 cd "$(dirname "$0")"
 : "${NAME:?run this through ./box check}"
@@ -18,7 +18,10 @@ for _ in $(seq 20); do
 done
 
 memory_bytes=$(numfmt --from=iec "${MEMORY^^}")
-allow_rules=$(jq '.permissions.allow | length' ".state/$NAME/managed-settings.json")
+allow_rules=$(jq '.permissions.allow | length' ".state/$NAME/claude/managed-settings.json")
+skills=$(sed -n 's|^.claude/skills/\([^	]*\).*|\1|p' ".state/$NAME/managed.txt" | tr '\n' ' ')
+rules=$(sed -n 's|^.claude/rules/\([^	]*\).*|\1|p' ".state/$NAME/managed.txt" | tr '\n' ' ')
+[ -s "$SECRETS_DIR/github-token" ] && has_token=yes || has_token=no
 
 inside=$(
     cat <<'EOF'
@@ -39,9 +42,30 @@ refuse "managed settings are read-only"        sh -c 'echo {} > /etc/claude-code
 expect "managed settings: only their rules apply" jq -e '.allowManagedPermissionRulesOnly == true' /etc/claude-code/managed-settings.json
 n=$(jq '.permissions.allow | length' /etc/claude-code/managed-settings.json)
 if [ "$n" = "$ALLOW_RULES" ]; then pass "managed settings: base + $TYPE rules ($n)"; else fail "managed settings: base + $TYPE rules (want $ALLOW_RULES, got $n)"; fi
-mounts=$(awk '$2 ~ /^\/(work|root|etc\/claude-code)/ {print $2}' /proc/self/mounts | sort | tr '\n' ' ')
-want="/etc/claude-code/managed-settings.json /root $work "
+mounts=$(awk '$2 ~ /^\/(work|root|etc\/claude-code|run\/secrets)/ {print $2}' /proc/self/mounts | sort | tr '\n' ' ')
+want="/etc/claude-code /root /run/secrets $work "
 if [ "$mounts" = "$want" ]; then pass "only the expected host mounts"; else fail "only the expected host mounts (got: $mounts)"; fi
+
+# Managed skills, rules and instructions
+m=/etc/claude-code
+for s in $SKILLS; do
+    expect "skill installed: $s"               test -s "$m/.claude/skills/$s/SKILL.md"
+done
+for r in $RULES; do
+    expect "rule installed: $r"                test -s "$m/.claude/rules/$r"
+done
+expect "box instructions installed (CLAUDE.md)" test -s "$m/CLAUDE.md"
+refuse "managed skills are read-only"          mkdir "$m/.claude/skills/agentbox-check"
+expect "the agent can write its own skills"    sh -c 'mkdir -p ~/.claude/skills && touch ~/.claude/skills/.agentbox-check && rm ~/.claude/skills/.agentbox-check'
+
+# Secrets
+refuse "secrets are read-only"                 touch /run/secrets/agentbox-check
+ask_github() { printf 'protocol=https\nhost=github.com\n\n' | GIT_TERMINAL_PROMPT=0 git credential fill 2>/dev/null | grep -q '^password=.'; }
+if [ "$HAS_TOKEN" = yes ]; then
+    expect "git push to GitHub uses the box's token" ask_github
+else
+    refuse "no GitHub credentials without a token" ask_github
+fi
 
 # Network
 for host in $(cat /tmp/allowlist); do
@@ -122,6 +146,7 @@ EOF
 out=$(docker compose run --rm -T --no-deps \
     -e AGENTBOX_SUPERVISE=0 -e NAME -e TYPE -e CPUS -e MEMORY -e GPU -e OTHER_PROXIES="${OTHER_PROXIES:-}" \
     -e MARKER="$marker" -e MEMORY_BYTES="$memory_bytes" -e ALLOW_RULES="$allow_rules" \
+    -e SKILLS="$skills" -e RULES="$rules" -e HAS_TOKEN="$has_token" \
     -v "$PWD/.state/$NAME/allowlist.txt:/tmp/allowlist:ro" \
     agent bash -c "$inside" 2>&1)
 echo "$out" | grep -E '^(PASS|FAIL) ' | sed 's/^/    /'
