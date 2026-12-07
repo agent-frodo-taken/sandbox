@@ -139,7 +139,9 @@ class Instance:
     def compose_env(self) -> dict[str, str]:
         """What compose.yaml needs; COMPOSE_FILE makes `docker compose` act on
         this instance's project."""
-        files = ["compose.yaml"] + (["compose.gpu.yaml"] if self.gpu else [])
+        files = ["compose.yaml"] + [str(layer / "compose.yaml") for layer in self.layers
+                                    if (layer / "compose.yaml").is_file()]
+        files += ["compose.gpu.yaml"] if self.gpu else []
         return {"NAME": self.name, "TYPE": self.type, "CPUS": self.cpus, "MEMORY": self.memory,
                 "GPU": "yes" if self.gpu else "no", "SECRETS_DIR": str(self.secrets),
                 "COMPOSE_FILE": ":".join(files)}
@@ -307,6 +309,8 @@ def assemble(inst: Instance) -> Assembly:
                 rel = file.relative_to(home)
                 place(file, instance / "home" / rel, f"home/{rel}", name)
             hosts.update(read_list(layer / "allowlist.txt"))
+            if (layer / "compose.yaml").is_file():
+                sources.append(("compose.yaml", name, "merged"))
 
         merged = merge_settings(settings)
         claude.mkdir(parents=True, exist_ok=True)
@@ -353,8 +357,8 @@ def assemble(inst: Instance) -> Assembly:
 def build_images(types: list[str], fresh: bool = False) -> None:
     """Build the base, proxy and type images. Docker's cache makes this quick
     when nothing changed; fresh rebuilds everything from the newest sources."""
-    step(f"Building images: base, proxy, {', '.join(types)}")
-    images = [("agentbox-base", "base"), ("agentbox-proxy", "proxy")]
+    step(f"Building images: base, proxy, dockerd, {', '.join(types)}")
+    images = [("agentbox-base", "base"), ("agentbox-proxy", "proxy"), ("agentbox-dockerd", "dockerd")]
     images += [(f"agentbox-{t}", f"types/{t}") for t in types]
     slow = []
     for tag, folder in images:
@@ -412,7 +416,7 @@ def cmd_up(names: list[str]) -> int:
     build_images(types_of(instances))
     for inst in instances:
         step(f"Starting {inst.name} ({inst.summary})")
-        assemble(inst)
+        assemble_live(inst)
         inst.compose("up", "-d", "--remove-orphans", what=f"starting {inst.name}")
     step("Waiting for the agents")
     return 0 if all([wait_ready(inst) for inst in instances]) else 1
@@ -463,20 +467,28 @@ def cmd_login(name: str) -> int:
     return 0 if wait_ready(inst) else 1
 
 
+def assemble_live(inst: Instance) -> Assembly:
+    """assemble(), then restart the proxy if it runs and its allowlist changed:
+    Squid reads the allowlist only at start."""
+    allowlist = inst.state / "allowlist.txt"
+    before = allowlist.read_text() if allowlist.exists() else ""
+    a = assemble(inst)
+    if allowlist.read_text() != before and inst.running("proxy"):
+        inst.compose("restart", "proxy", what="restarting the proxy")
+        say("allowlist changed: proxy restarted (the session stays up)")
+    return a
+
+
 def cmd_apply(names: list[str]) -> int:
     for inst in pick(names):
-        before = (inst.state / "allowlist.txt").read_text() if (inst.state / "allowlist.txt").exists() else ""
-        a = assemble(inst)
+        a = assemble_live(inst)
         step(f"{inst.name}: {count(len(a.hosts), 'allowed host')}, {count(a.allow_rules, 'permission rule')}, "
              f"{count(len(a.skills), 'skill')}, {count(len(a.rules), 'rule')}, "
              f"{count(len(a.shell_files), 'shell file')}, {count(len(a.home_files), 'home file')}")
         if not inst.running():
             say(f"not running; ./box up {inst.name} starts it with these")
             continue
-        # Claude reloads its settings itself; Squid reads its allowlist at start.
-        if (inst.state / "allowlist.txt").read_text() != before:
-            inst.compose("restart", "proxy", what="restarting the proxy")
-            say("allowlist changed: proxy restarted (the session stays up)")
+        # Claude reloads its settings itself.
         inst.compose("exec", "-T", "agent", "agent-seed", what="placing home files")
         say("settings, skills and shell are live; new home files are in place")
     return 0
@@ -525,12 +537,15 @@ def cmd_denied(name: str) -> int:
 def cmd_rm(name: str) -> int:
     if not NAME_RE.match(name):
         raise Problem(f"'{name}' isn't an instance name")
-    answer = input(f"This deletes {name}'s containers and home volume (its login, history and own "
-                   f"skills). workspaces/{name} is kept.\nType the name to confirm: ")
+    answer = input(f"This deletes {name}'s containers and volumes (its login, history, own skills "
+                   f"and Docker images). workspaces/{name} is kept.\nType the name to confirm: ")
     if answer.strip() != name:
         raise Problem("not confirmed; nothing deleted")
     run(["docker", "compose", "-p", f"agentbox-{name}", "down", "--remove-orphans"], what="removing containers")
-    run(["docker", "volume", "rm", f"agentbox-{name}-home"], check=False)
+    volumes = {f"agentbox-{name}-home", f"agentbox-{name}-docker"} & set(docker("volume", "ls", "-q").split())
+    volumes |= set(docker("volume", "ls", "-q", "--filter", f"label=com.docker.compose.project=agentbox-{name}").split())
+    if volumes:
+        run(["docker", "volume", "rm", *sorted(volumes)], check=False)
     shutil.rmtree(STATE / name, ignore_errors=True)
     say(f"{name}: deleted")
     return 0
@@ -736,8 +751,11 @@ def other_proxies(inst: Instance) -> str:
 
 def check(inst: Instance) -> bool:
     step(f"Checking {inst.name} ({inst.summary})")
-    a = assemble(inst)
-    inst.compose("up", "-d", "proxy", what="starting the proxy")
+    a = assemble_live(inst)
+    # Everything but the agent, which runs fresh below: the proxy, and the
+    # services that layers' compose.yaml files add.
+    services = inst.compose("config", "--services", what="listing services").stdout.split()
+    inst.compose("up", "-d", *[s for s in services if s != "agent"], what="starting the services")
     for _ in range(20):
         if inst.compose("exec", "-T", "proxy", "nc", "-z", "127.0.0.1", "8888", check=False).returncode == 0:
             break
@@ -754,8 +772,10 @@ def check(inst: Instance) -> bool:
         "HAS_TOKEN": "yes" if (inst.secrets / "github-token").is_file() else "no",
         "AGENTBOX_SUPERVISE": "0",
     }
-    script = Path("check.sh").read_text() + f"\n# The tools of type {inst.type}\n"
-    script += Path("types", inst.type, "check.sh").read_text()
+    script = Path("check.sh").read_text()
+    for layer in inst.layers:  # each layer's own checks, like the type's tools
+        if (layer / "check.sh").is_file():
+            script += f"\n# From {layer}/check.sh\n" + (layer / "check.sh").read_text()
     flags = [arg for key, value in env.items() for arg in ("-e", f"{key}={value}")]
     result = inst.compose("run", "--rm", "-T", "--no-deps", *flags,
                           "-v", f"{ROOT / inst.state / 'allowlist.txt'}:/tmp/allowlist:ro",
@@ -847,7 +867,7 @@ def main() -> int:
     build = command("build", "rebuild images from scratch (new Claude Code, OS updates)")
     build.add_argument("types", nargs="*", metavar="type")
     command("down", "stop instances; workspaces, homes and logins are kept", "names")
-    command("rm", "delete an instance's containers and home volume (asks first)", "name")
+    command("rm", "delete an instance's containers and volumes (asks first)", "name")
 
     args = parser.parse_args()
     if args.command is None:

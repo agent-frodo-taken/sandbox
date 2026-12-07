@@ -19,6 +19,11 @@ RUN curl -fsSL https://claude.ai/install.sh | bash -s -- "${CLAUDE_VERSION}" \
     && rm -rf /root/.local /root/.claude /root/.claude.json \
     && claude --version
 
+# The Docker CLI with compose and buildx. It talks to a daemon only in boxes
+# with the docker profile (profiles/docker), each with a private daemon.
+COPY --from=docker:29-cli /usr/local/bin/docker /usr/local/bin/
+COPY --from=docker:29-cli /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
+
 COPY agent-start agent-health agent-seed git-credential-agentbox /usr/local/bin/
 COPY gitconfig /etc/gitconfig
 COPY sway.conf bashenv /etc/agentbox/

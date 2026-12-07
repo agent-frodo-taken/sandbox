@@ -1,0 +1,50 @@
+# Added to instances with the docker profile: a private Docker daemon for the
+# agent, so it can build and run containers. It shares nothing with the host's
+# Docker, sits only on the instance's inner network (its pulls, builds and
+# containers reach the outside only through the proxy), and sees only the
+# workspace, at the same path as the agent, so bind mounts of /work/<name>
+# work.
+services:
+  agent:
+    depends_on: [docker]
+    volumes:
+      - docker-socket:/run/dind
+    environment:
+      DOCKER_HOST: unix:///run/dind/docker.sock
+      # Ports that containers publish are at docker:<port>, not through the proxy.
+      NO_PROXY: localhost,127.0.0.1,docker
+      no_proxy: localhost,127.0.0.1,docker
+      TESTCONTAINERS_HOST_OVERRIDE: docker
+
+  docker:
+    image: agentbox-dockerd
+    pull_policy: never
+    restart: unless-stopped
+    depends_on: [proxy]
+    # Enough to run containers, without --privileged and so without the host's
+    # devices (sound, camera, GPU, kvm). Every capability, but under rootless
+    # Docker that is within your own user's rights.
+    cap_add: [ALL]
+    security_opt: [seccomp=unconfined, systempaths=unconfined]
+    cgroup: private
+    environment:
+      DOCKER_TLS_CERTDIR: ""
+      HTTPS_PROXY: http://proxy:8888
+      HTTP_PROXY: http://proxy:8888
+      NO_PROXY: localhost,127.0.0.1
+    volumes:
+      - ./workspaces/${NAME}:/work/${NAME}
+      - docker-socket:/run/dind
+      - docker:/var/lib/docker
+    # Its containers count here, on top of the agent's own size.
+    cpus: ${CPUS:?}
+    mem_limit: ${MEMORY:?}
+    pids_limit: 4096
+    networks: [inner]
+
+volumes:
+  docker-socket: {}
+  # Images, containers and build cache; kept like the home volume, removed by
+  # ./box rm.
+  docker:
+    name: agentbox-${NAME}-docker

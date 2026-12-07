@@ -1,0 +1,19 @@
+#!/bin/sh
+# The daemon listens only on a socket shared with the agent. Its pulls go
+# through the instance's proxy (HTTPS_PROXY, set in the compose file).
+#
+# Not privileged, so no host devices: it has every capability, but within the
+# user namespace of rootless Docker, which is no more than your user's rights.
+# A private cgroup namespace, mounted again writable here, lets it limit its
+# containers.
+#
+# Containers it runs can't resolve the name `proxy` (Docker's DNS doesn't
+# nest), so it's forwarded at a fixed address that every one of them can
+# reach: 10.213.0.1:3128, the daemon's own address on its default bridge.
+# The agent's ~/.docker/config.json points builds and containers there.
+set -e
+umount /sys/fs/cgroup
+mount -t cgroup2 cgroup /sys/fs/cgroup
+socat TCP-LISTEN:3128,fork,reuseaddr TCP:proxy:8888 &
+exec dockerd-entrypoint.sh dockerd --host=unix:///run/dind/docker.sock \
+    --bip=10.213.0.1/24 --default-address-pool base=10.214.0.0/16,size=24 "$@"
