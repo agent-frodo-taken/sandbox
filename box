@@ -1,418 +1,878 @@
-#!/bin/bash
-# box: run the Claude agent instances defined in instances.conf.
-set -euo pipefail
-cd "$(dirname "$(readlink -f "$0")")"
+#!/usr/bin/env python3
+"""box: run Claude Code agents, each in a box of its own.
 
-usage() {
-    cat <<'EOF'
-Usage: ./box <command> [name...]
+Instances are the lines of instances.conf. Each one is a Compose project
+(compose.yaml) whose read-only parts ./box assembles from layers: base/,
+types/<type>/, profiles/<profile>/ and instances/<name>/. See README.md.
+"""
 
-Instances are the lines of instances.conf. Commands that take names act on
-all instances when none are given.
+from __future__ import annotations
 
-  up [name...]       Build images if needed, start, and wait until each is up
-  down [name...]     Stop and remove containers; disks and login are kept
-  status             Every instance: type, size, and what its agent is doing
-  login <name>       Sign the instance in with your claude.ai account
-  setup <name>       Run the agent in this terminal to answer a prompt
-  logs <name>        Follow the agent's output
-  config <name>      Print the instance's final compose configuration
-  shell <name>       A shell in the instance's agent container
-  allow [name...]    Apply edits to allowlists, settings, skills and rules
-                     (sessions stay up)
-  skills [name...]   Managed skills, and the ones each agent wrote itself,
-                     with what changed since you last looked
-  secret <name> [key [--rm]]
-                     Set a secret for an instance (prompts for the value), list
-                     its secrets, or delete one; e.g. github-token
-  vendor [--update]  Fetch the skills and rules in vendor.conf at their pinned
-                     commits, or move them to the newest commits
-  denied <name>      Hosts the instance's proxy refused
-  check [name...]    Prove each box holds: files, network, isolation, limits, health
-  build [type...]    Rebuild images from scratch (new Claude Code, OS updates);
-                     then ./box up moves instances onto them
-  rm <name>          Delete an instance's containers and home volume (asks first);
-                     its workspace folder is kept
-EOF
-}
+import argparse
+import getpass
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
 
-die() { echo "box: $*" >&2; exit 1; }
+ROOT = Path(__file__).resolve().parent
+STATE = Path(".state")  # assembled files, per instance; relative to ROOT
+SECRETS = Path(os.environ.get("AGENTBOX_SECRETS", Path.home() / ".config/agentbox/secrets"))
+READY_TIMEOUT = 180  # seconds to wait for an agent's session link
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
-# The instances: "name type cpus memory gpu" lines.
-instances() { grep -vE '^[[:space:]]*(#|$)' instances.conf | awk '{print $1, $2, $3, $4, $5}'; }
-names() { instances | awk '{print $1}'; }
 
-# load <name>: sets the variables compose.yaml needs, and COMPOSE_FILE so that
-# plain `docker compose` acts on this instance's project.
-load() {
-    local line
-    line=$(instances | awk -v n="$1" '$1 == n')
-    [ -n "$line" ] || die "no instance named '$1' in instances.conf"
-    read -r NAME TYPE CPUS MEMORY GPU <<<"$line"
-    [[ $NAME =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "$NAME: use lowercase letters, digits and dashes"
-    [ -f "types/$TYPE/Dockerfile" ] || die "$NAME: unknown type '$TYPE' (no types/$TYPE/Dockerfile)"
-    [[ $CPUS =~ ^[0-9.]+$ ]] || die "$NAME: cpus must be a number, not '$CPUS'"
-    [[ $MEMORY =~ ^[0-9]+[kmg]$ ]] || die "$NAME: memory must look like 4g or 512m, not '$MEMORY'"
-    case $GPU in yes | no) ;; *) die "$NAME: gpu must be yes or no, not '$GPU'" ;; esac
-    SECRETS_DIR=${AGENTBOX_SECRETS:-$HOME/.config/agentbox/secrets}/$NAME
-    COMPOSE_FILE=compose.yaml
-    [ "$GPU" = no ] || COMPOSE_FILE+=:compose.gpu.yaml
-    export NAME TYPE CPUS MEMORY GPU SECRETS_DIR COMPOSE_FILE
-}
+# Output ---------------------------------------------------------------------
 
-# The instance's managed Claude folder, mounted read-only at /etc/claude-code:
-# settings, CLAUDE.md, rules and skills, assembled from base/claude and
-# types/<type>/claude (the type wins for a rule or skill of the same name).
-# Plus the proxy's allowlist. Everything is updated in place, so running
-# containers see the change through their mounts.
-write_policy() {
-    local state=".state/$NAME" layer src f hosts
-    local new="$state/claude.new"
-    mkdir -p "$state/claude" "workspaces/$NAME"
-    mkdir -p -m 700 "$SECRETS_DIR" && chmod 700 "${SECRETS_DIR%/*}"
-    rm -rf "$new" "$state/managed-settings.json"
-    mkdir -p "$new/.claude/rules" "$new/.claude/skills"
-    declare -A origin=()
-    : >"$state/managed.txt"
+COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ
 
-    # place <file or folder> <path in the managed folder> <layer>
-    place() {
-        if [ -n "${origin[$2]:-}" ]; then
-            echo "$2	$3	replaces ${origin[$2]}" >>"$state/managed.txt"
-        else
-            echo "$2	$3" >>"$state/managed.txt"
-        fi
-        origin[$2]=$3
-        rm -rf "${new:?}/$2"
-        cp -rL "$1" "$new/$2" # -L: a symlinked skill becomes a copy
+
+def paint(text: str, code: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if COLOR else text
+
+
+def bold(text: str) -> str: return paint(text, "1")
+def dim(text: str) -> str: return paint(text, "2")
+def red(text: str) -> str: return paint(text, "31")
+def green(text: str) -> str: return paint(text, "32")
+def yellow(text: str) -> str: return paint(text, "33")
+
+
+def count(n: int, thing: str) -> str:
+    return f"{n} {thing}" if n == 1 else f"{n} {thing}s"
+
+
+def step(message: str) -> None:
+    print(paint("==> ", "1;34") + bold(message), flush=True)
+
+
+def say(message: str = "") -> None:
+    print(f"    {message}", flush=True)
+
+
+class Problem(Exception):
+    """Something the user needs to know or fix; ends the command."""
+
+    def __init__(self, message: str, hint: str = ""):
+        super().__init__(message)
+        self.hint = hint
+
+
+def table(rows: list[list[str]], indent: str = "") -> None:
+    """Print rows in columns; the first row is the header."""
+    plain = lambda cell: re.sub(r"\033\[[0-9;]*m", "", cell)
+    widths = [max(len(plain(row[i])) for row in rows) for i in range(len(rows[0]))]
+    for n, row in enumerate(rows):
+        cells = [cell + " " * (width - len(plain(cell))) for cell, width in zip(row, widths)]
+        line = indent + "  ".join(cells).rstrip()
+        print(dim(line) if n == 0 else line)
+
+
+# Running things -------------------------------------------------------------
+
+
+def run(args: list[str], *, env: dict | None = None, what: str = "", interactive: bool = False,
+        check: bool = True, binary: bool = False) -> subprocess.CompletedProcess:
+    """Run a command. Output is captured, and shown only if it fails, unless
+    interactive. `what` names the step in the error message."""
+    try:
+        result = subprocess.run(args, env={**os.environ, **(env or {})},
+                                capture_output=not interactive, text=not binary)
+    except FileNotFoundError:
+        raise Problem(f"{args[0]} isn't installed; ./box needs docker, rsync and git")
+    if check and result.returncode != 0:
+        if interactive:
+            output = ""  # the user saw it
+        elif binary:
+            output = result.stderr.decode(errors="replace")
+        else:
+            output = result.stdout + result.stderr
+        tail = "\n".join("    | " + line for line in output.strip().splitlines()[-15:])
+        raise Problem(f"{what or ' '.join(args[:3])} failed" + (f":\n{tail}" if tail else ""))
+    return result
+
+
+def docker(*args: str, what: str = "", check: bool = True) -> str:
+    return run(["docker", *args], what=what, check=check).stdout.strip()
+
+
+# Instances ------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Instance:
+    name: str
+    type: str
+    cpus: str
+    memory: str
+    gpu: bool
+    profiles: tuple[str, ...]
+
+    @property
+    def layers(self) -> list[Path]:
+        """Where its files come from, in order: later layers win."""
+        return [Path("base"), Path("types", self.type),
+                *(Path("profiles", p) for p in self.profiles), Path("instances", self.name)]
+
+    @property
+    def state(self) -> Path: return STATE / self.name
+    @property
+    def workspace(self) -> Path: return Path("workspaces", self.name)
+    @property
+    def secrets(self) -> Path: return SECRETS / self.name
+    @property
+    def volume(self) -> str: return f"agentbox-{self.name}-home"
+    @property
+    def summary(self) -> str:
+        profiles = f", profiles {','.join(self.profiles)}" if self.profiles else ""
+        return f"{self.type}, {self.cpus} cpus, {self.memory}, gpu {'yes' if self.gpu else 'no'}{profiles}"
+
+    def compose_env(self) -> dict[str, str]:
+        """What compose.yaml needs; COMPOSE_FILE makes `docker compose` act on
+        this instance's project."""
+        files = ["compose.yaml"] + (["compose.gpu.yaml"] if self.gpu else [])
+        return {"NAME": self.name, "TYPE": self.type, "CPUS": self.cpus, "MEMORY": self.memory,
+                "GPU": "yes" if self.gpu else "no", "SECRETS_DIR": str(self.secrets),
+                "COMPOSE_FILE": ":".join(files)}
+
+    def compose(self, *args: str, what: str = "", interactive: bool = False,
+                check: bool = True) -> subprocess.CompletedProcess:
+        return run(["docker", "compose", *args], env=self.compose_env(), what=what,
+                   interactive=interactive, check=check)
+
+    def exec_compose(self, *args: str) -> None:
+        """Hand the terminal over to `docker compose`."""
+        os.execvpe("docker", ["docker", "compose", *args], {**os.environ, **self.compose_env()})
+
+    def running(self, service: str = "agent") -> bool:
+        return bool(self.compose("ps", "-q", service, check=False).stdout.strip())
+
+    def require_running(self, service: str = "agent") -> None:
+        if not self.running(service):
+            raise Problem(f"{self.name} isn't running", hint=f"start it with ./box up {self.name}")
+
+    def agent_state(self) -> str:
+        result = self.compose("exec", "-T", "agent", "cat", "/tmp/agent.state", check=False)
+        return result.stdout.strip() if result.returncode == 0 else "not running"
+
+
+def read_instances() -> dict[str, Instance]:
+    instances: dict[str, Instance] = {}
+    for number, line in enumerate(Path("instances.conf").read_text().splitlines(), 1):
+        fields = line.split("#", 1)[0].split()
+        if not fields:
+            continue
+        where = f"instances.conf line {number}"
+        if len(fields) not in (5, 6):
+            raise Problem(f"{where}: expected name, type, cpus, memory, gpu and optionally "
+                          f"profiles, but found {len(fields)} columns")
+        name, type_, cpus, memory, gpu, *rest = fields
+        profiles = tuple(p for p in (rest[0].split(",") if rest else []) if p not in ("", "-"))
+        if not NAME_RE.match(name):
+            raise Problem(f"{where}: name '{name}' may only have lowercase letters, digits and dashes")
+        if name in instances:
+            raise Problem(f"{where}: there's already an instance named '{name}'")
+        if not Path("types", type_, "Dockerfile").is_file():
+            known = ", ".join(sorted(p.parent.name for p in Path("types").glob("*/Dockerfile")))
+            raise Problem(f"{where}: unknown type '{type_}'", hint=f"types are folders in types/: {known}")
+        if not re.fullmatch(r"[0-9]+(\.[0-9]+)?", cpus):
+            raise Problem(f"{where}: cpus must be a number, not '{cpus}'")
+        if not re.fullmatch(r"[0-9]+[kmg]", memory):
+            raise Problem(f"{where}: memory must look like 4g or 512m, not '{memory}'")
+        if gpu not in ("yes", "no"):
+            raise Problem(f"{where}: gpu must be yes or no, not '{gpu}'")
+        for p in profiles:
+            if not Path("profiles", p).is_dir():
+                raise Problem(f"{where}: no profile '{p}'", hint=f"a profile is a folder: profiles/{p}/")
+        instances[name] = Instance(name, type_, cpus, memory, gpu == "yes", profiles)
+    return instances
+
+
+def pick(names: list[str]) -> list[Instance]:
+    """The named instances, or all of them when no names are given."""
+    instances = read_instances()
+    if not names:
+        if not instances:
+            raise Problem("instances.conf has no instances yet")
+        return list(instances.values())
+    for name in names:
+        if name not in instances:
+            raise Problem(f"no instance named '{name}'",
+                          hint=f"instances.conf has: {', '.join(instances) or 'none'}")
+    return [instances[name] for name in names]
+
+
+# Assembly: the layers become each instance's read-only files ----------------
+
+
+@dataclass
+class Assembly:
+    sources: list[tuple[str, str, str]]  # (file in the box, layer, note)
+    skills: list[str]
+    rules: list[str]
+    shell_files: list[str]
+    home_files: list[str]
+    allow_rules: int
+    hosts: list[str]
+
+
+def merge_settings(parts: list[dict]) -> dict:
+    """Objects merge deeply, later layers win; permission lists add up."""
+    def deep(a: dict, b: dict) -> dict:
+        out = dict(a)
+        for key, value in b.items():
+            out[key] = deep(out[key], value) if isinstance(out.get(key), dict) and isinstance(value, dict) else value
+        return out
+
+    merged: dict = {}
+    lists: dict[str, set] = {"allow": set(), "deny": set()}
+    for part in parts:
+        permissions = dict(part.get("permissions", {}))
+        for key in lists:
+            lists[key].update(permissions.pop(key, []))
+        merged = deep(merged, {**part, "permissions": permissions})
+    merged.setdefault("permissions", {}).update({key: sorted(rules) for key, rules in lists.items()})
+    return merged
+
+
+def read_list(path: Path) -> list[str]:
+    if not path.is_file():
+        return []
+    return [line.strip() for line in path.read_text().splitlines()
+            if line.strip() and not line.strip().startswith("#")]
+
+
+def assemble(inst: Instance) -> Assembly:
+    """Build the instance's files from its layers into .state/<name>/:
+
+      claude/         /etc/claude-code: settings, CLAUDE.md, rules, skills
+      instance/       /etc/agentbox/instance: shell.sh, home/
+      allowlist.txt   the proxy's allowed hosts
+
+    Files are updated in place, so running containers see changes through
+    their mounts."""
+    sources: list[tuple[str, str, str]] = []
+    origin: dict[str, str] = {}
+    settings: list[dict] = []
+    instructions: list[str] = []
+    shell: dict[str, Path] = {}  # file name -> the layer's file; later layers replace
+    hosts: set[str] = set()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        new = Path(tmp)
+        claude, instance = new / "claude", new / "instance"
+
+        def place(src: Path, dest: Path, shown: str, layer: str) -> None:
+            note = f"replaces {origin[shown]}" if shown in origin else ""
+            origin[shown] = layer
+            sources.append((shown, layer, note))
+            shutil.rmtree(dest, ignore_errors=True)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            # Symlinks are followed: the box gets a copy, never a link out.
+            shutil.copytree(src, dest) if src.is_dir() else shutil.copyfile(src, dest)
+
+        for layer in inst.layers:
+            if not layer.is_dir():
+                continue
+            name = str(layer)
+            if (layer / "claude/settings.json").is_file():
+                try:
+                    settings.append(json.loads((layer / "claude/settings.json").read_text()))
+                except json.JSONDecodeError as e:
+                    raise Problem(f"{layer}/claude/settings.json isn't valid JSON: {e}")
+                sources.append(("settings.json", name, "merged" if len(settings) > 1 else ""))
+            if (layer / "claude/CLAUDE.md").is_file():
+                instructions.append((layer / "claude/CLAUDE.md").read_text().strip())
+                sources.append(("CLAUDE.md", name, "appended" if len(instructions) > 1 else ""))
+            for rule in sorted((layer / "claude/rules").glob("*.md")):
+                place(rule, claude / ".claude/rules" / rule.name, f"rules/{rule.name}", name)
+            for skill in sorted((layer / "claude/skills").glob("*")):
+                if (skill / "SKILL.md").is_file():
+                    place(skill, claude / ".claude/skills" / skill.name, f"skills/{skill.name}", name)
+            for script in sorted((layer / "shell").glob("*.sh")):
+                note = f"replaces {shell[script.name].parent.parent}" if script.name in shell else ""
+                sources.append((f"shell/{script.name}", name, note))
+                shell[script.name] = script
+            home = layer / "home"
+            for file in sorted(p for p in home.rglob("*") if p.is_file()):
+                rel = file.relative_to(home)
+                place(file, instance / "home" / rel, f"home/{rel}", name)
+            hosts.update(read_list(layer / "allowlist.txt"))
+
+        merged = merge_settings(settings)
+        claude.mkdir(parents=True, exist_ok=True)
+        (claude / "managed-settings.json").write_text(json.dumps(merged, indent=2) + "\n")
+        (claude / "CLAUDE.md").write_text("\n\n".join(instructions) + "\n")
+
+        loaded = [str(shell[n]) for n in sorted(shell)]
+        script = [f"# Terminal settings for {inst.name}, assembled by ./box from the layers'",
+                  "# shell/ folders. Read-only: edit those, then run ./box apply.",
+                  f'AGENTBOX_SHELL="{" ".join(loaded)}"']
+        for path in loaded:
+            script += ["", f"# --- {path}", Path(path).read_text().rstrip()]
+        (instance / "home").mkdir(parents=True, exist_ok=True)
+        (instance / "shell.sh").write_text("\n".join(script) + "\n")
+
+        inst.state.mkdir(parents=True, exist_ok=True)
+        inst.workspace.mkdir(parents=True, exist_ok=True)
+        inst.secrets.mkdir(parents=True, exist_ok=True, mode=0o700)
+        inst.secrets.parent.chmod(0o700)
+        for part in ("claude", "instance"):
+            # rsync keeps the folder itself, which is what the containers mount.
+            run(["rsync", "-a", "--delete", f"{new / part}/", f"{inst.state / part}/"],
+                what=f"updating {inst.state / part}")
+
+    # A file mount: written in place, never replaced.
+    allowlist = sorted(hosts)
+    with open(inst.state / "allowlist.txt", "w") as f:
+        f.write("\n".join(allowlist) + "\n")
+
+    return Assembly(
+        sources=sources,
+        skills=sorted(path.split("/", 1)[1] for path in origin if path.startswith("skills/")),
+        rules=sorted(path.split("/", 1)[1] for path in origin if path.startswith("rules/")),
+        shell_files=loaded,
+        home_files=sorted(path.split("/", 1)[1] for path in origin if path.startswith("home/")),
+        allow_rules=len(merged["permissions"]["allow"]),
+        hosts=allowlist,
+    )
+
+
+# Images ---------------------------------------------------------------------
+
+
+def build_images(types: list[str], fresh: bool = False) -> None:
+    """Build the base, proxy and type images. Docker's cache makes this quick
+    when nothing changed; fresh rebuilds everything from the newest sources."""
+    step(f"Building images: base, proxy, {', '.join(types)}")
+    images = [("agentbox-base", "base"), ("agentbox-proxy", "proxy")]
+    images += [(f"agentbox-{t}", f"types/{t}") for t in types]
+    slow = []
+    for tag, folder in images:
+        extra = []
+        if fresh:
+            # The type images start from agentbox-base, which only exists here.
+            extra = ["--no-cache"] if folder.startswith("types/") else ["--pull", "--no-cache"]
+        started = time.monotonic()
+        run(["docker", "build", "-q", *extra, "-t", tag, folder], what=f"building {tag}")
+        if (took := time.monotonic() - started) >= 2:
+            slow.append(f"{tag} ({took:.0f}s)")
+    say(f"built {', '.join(slow)}; the rest were up to date" if slow else dim("all up to date"))
+
+
+def types_of(instances: list[Instance]) -> list[str]:
+    return sorted({inst.type for inst in instances})
+
+
+# Waiting for agents ---------------------------------------------------------
+
+
+def describe_state(state: str) -> str:
+    if state == "ready":
+        return green("ready")
+    if state.startswith("needs-login"):
+        return yellow("needs login")
+    if state == "starting":
+        return yellow("starting")
+    if state == "not running":
+        return dim("not running")
+    return red(state)
+
+
+def wait_ready(inst: Instance) -> bool:
+    deadline = time.monotonic() + READY_TIMEOUT
+    while True:
+        state = inst.agent_state()
+        if state == "ready":
+            say(f"{inst.name}: {green('ready')}, in claude.ai as '{inst.name}'")
+            return True
+        if state.startswith("needs-login"):
+            say(f"{inst.name}: {yellow('not logged in yet')}; run ./box login {inst.name}")
+            return True
+        if time.monotonic() > deadline:
+            say(f"{inst.name}: {red(state)} after {READY_TIMEOUT}s; see ./box logs {inst.name}")
+            return False
+        time.sleep(2)
+
+
+# Commands -------------------------------------------------------------------
+
+
+def cmd_up(names: list[str]) -> int:
+    instances = pick(names)
+    build_images(types_of(instances))
+    for inst in instances:
+        step(f"Starting {inst.name} ({inst.summary})")
+        assemble(inst)
+        inst.compose("up", "-d", "--remove-orphans", what=f"starting {inst.name}")
+    step("Waiting for the agents")
+    return 0 if all([wait_ready(inst) for inst in instances]) else 1
+
+
+def cmd_down(names: list[str]) -> int:
+    for inst in pick(names):
+        inst.compose("down", what=f"stopping {inst.name}")
+        say(f"{inst.name}: stopped; its workspace and home are kept")
+    return 0
+
+
+def cmd_status() -> int:
+    instances = read_instances()
+    states = {inst.name: inst.agent_state() for inst in instances.values()}
+    rows = [["NAME", "TYPE", "CPUS", "MEMORY", "GPU", "PROFILES", "STATE"]]
+    for inst in instances.values():
+        rows.append([inst.name, inst.type, inst.cpus, inst.memory, "yes" if inst.gpu else "no",
+                     ",".join(inst.profiles) or "-", describe_state(states[inst.name])])
+    table(rows)
+    # Instances with containers or a home volume, but no line any more.
+    projects = json.loads(docker("compose", "ls", "-a", "--format", "json") or "[]")
+    found = {p["Name"].removeprefix("agentbox-") for p in projects if p["Name"].startswith("agentbox-")}
+    found |= {v.removeprefix("agentbox-").removesuffix("-home")
+              for v in docker("volume", "ls", "-q").split() if re.fullmatch(r"agentbox-.+-home", v)}
+    for name in sorted(found - instances.keys()):
+        print(yellow(f"{name}: not in instances.conf, but has containers or a home volume") +
+              dim(f" (./box rm {name} deletes them)"))
+    for name, state in states.items():
+        if state.startswith("needs-login"):
+            print(dim(f"{name}: run ./box login {name} to sign it in"))
+    return 0
+
+
+def cmd_login(name: str) -> int:
+    inst = pick([name])[0]
+    build_images([inst.type])
+    assemble(inst)
+    step(f"Signing {inst.name} in")
+    inst.compose("up", "-d", "proxy", what="starting the proxy")
+    inst.compose("stop", "agent", what="stopping the agent")
+    say("Open the link below and approve; your claude.ai account is used.")
+    inst.compose("run", "--rm", "agent", "claude", "auth", "login", interactive=True, what="login")
+    inst.compose("run", "--rm", "agent", "claude", "auth", "status", "--text", interactive=True,
+                 what="checking the login")
+    step(f"Starting {inst.name}")
+    inst.compose("up", "-d", "agent", what=f"starting {inst.name}")
+    return 0 if wait_ready(inst) else 1
+
+
+def cmd_apply(names: list[str]) -> int:
+    for inst in pick(names):
+        before = (inst.state / "allowlist.txt").read_text() if (inst.state / "allowlist.txt").exists() else ""
+        a = assemble(inst)
+        step(f"{inst.name}: {count(len(a.hosts), 'allowed host')}, {count(a.allow_rules, 'permission rule')}, "
+             f"{count(len(a.skills), 'skill')}, {count(len(a.rules), 'rule')}, "
+             f"{count(len(a.shell_files), 'shell file')}, {count(len(a.home_files), 'home file')}")
+        if not inst.running():
+            say(f"not running; ./box up {inst.name} starts it with these")
+            continue
+        # Claude reloads its settings itself; Squid reads its allowlist at start.
+        if (inst.state / "allowlist.txt").read_text() != before:
+            inst.compose("restart", "proxy", what="restarting the proxy")
+            say("allowlist changed: proxy restarted (the session stays up)")
+        inst.compose("exec", "-T", "agent", "agent-seed", what="placing home files")
+        say("settings, skills and shell are live; new home files are in place")
+    return 0
+
+
+def cmd_config(name: str) -> int:
+    inst = pick([name])[0]
+    a = assemble(inst)
+    print(inst.compose("config", what="rendering the configuration").stdout, end="")
+    print("# Files ./box assembled, and the layer each came from (later layers win):")
+    rows = [["# FILE", "LAYER", "NOTE"]] + [[f"#   {path}", layer, note] for path, layer, note in a.sources]
+    table(rows)
+    return 0
+
+
+def cmd_logs(name: str) -> int:
+    pick([name])[0].exec_compose("logs", "-f", "agent")
+    return 0
+
+
+def cmd_shell(name: str) -> int:
+    inst = pick([name])[0]
+    inst.require_running()
+    inst.exec_compose("exec", "agent", "bash")
+    return 0
+
+
+def cmd_denied(name: str) -> int:
+    inst = pick([name])[0]
+    inst.require_running("proxy")
+    log = inst.compose("exec", "-T", "-u", "squid", "proxy", "cat", "/var/log/squid/access.log",
+                       what="reading the proxy log").stdout
+    counts: dict[str, int] = {}
+    for line in log.splitlines():
+        fields = line.split()
+        if len(fields) >= 6 and "DENIED" in fields[3]:
+            counts[fields[5]] = counts.get(fields[5], 0) + 1
+    if not counts:
+        say("nothing refused since the proxy started")
+        return 0
+    table([["COUNT", "HOST"]] + [[str(n), host] for host, n in sorted(counts.items(), key=lambda x: -x[1])])
+    print(dim(f"To allow one, add it to an allowlist.txt (see README), then ./box apply {name}"))
+    return 0
+
+
+def cmd_rm(name: str) -> int:
+    if not NAME_RE.match(name):
+        raise Problem(f"'{name}' isn't an instance name")
+    answer = input(f"This deletes {name}'s containers and home volume (its login, history and own "
+                   f"skills). workspaces/{name} is kept.\nType the name to confirm: ")
+    if answer.strip() != name:
+        raise Problem("not confirmed; nothing deleted")
+    run(["docker", "compose", "-p", f"agentbox-{name}", "down", "--remove-orphans"], what="removing containers")
+    run(["docker", "volume", "rm", f"agentbox-{name}-home"], check=False)
+    shutil.rmtree(STATE / name, ignore_errors=True)
+    say(f"{name}: deleted")
+    return 0
+
+
+def cmd_build(types: list[str]) -> int:
+    known = sorted(p.parent.name for p in Path("types").glob("*/Dockerfile"))
+    for t in types:
+        if t not in known:
+            raise Problem(f"unknown type '{t}'", hint=f"types: {', '.join(known)}")
+    build_images(types or known, fresh=True)
+    step("Done. ./box up moves instances onto the new images")
+    return 0
+
+
+# Secrets --------------------------------------------------------------------
+
+
+def cmd_secret(name: str, key: str | None, remove: bool) -> int:
+    inst = pick([name])[0]
+    inst.secrets.mkdir(parents=True, exist_ok=True, mode=0o700)
+    inst.secrets.parent.chmod(0o700)
+    if key is None:
+        keys = sorted(p.name for p in inst.secrets.iterdir())
+        say(f"{name}: {', '.join(keys)}" if keys else f"{name} has no secrets")
+        return 0
+    if not NAME_RE.match(key):
+        raise Problem("secret names use lowercase letters, digits and dashes, like github-token")
+    path = inst.secrets / key
+    if remove:
+        path.unlink(missing_ok=True)
+        say(f"{name}: {key} removed")
+        return 0
+    if sys.stdin.isatty():
+        value = getpass.getpass(f"    {key} for {name} (not shown): ")
+    else:
+        value = sys.stdin.read()
+    if not value.strip():
+        raise Problem("the value is empty; nothing saved")
+    path.touch(mode=0o600)
+    path.chmod(0o600)
+    path.write_text(value.strip() + "\n")
+    say(f"{name}: {key} saved; the agent reads it at /run/secrets/{key}, no restart needed")
+    return 0
+
+
+# Skills the agents write ----------------------------------------------------
+
+
+def skills_in(files: list[tuple[str, float, bytes]]) -> dict[str, tuple[str, float]]:
+    """Group (path, mtime, content) files under a skills folder into skills:
+    name -> (content hash, newest mtime). A skill is a folder with a SKILL.md."""
+    by_skill: dict[str, list[tuple[str, float, bytes]]] = {}
+    for path, mtime, data in files:
+        by_skill.setdefault(path.split("/", 1)[0], []).append((path, mtime, data))
+    skills = {}
+    for name, members in by_skill.items():
+        if any(path == f"{name}/SKILL.md" for path, _, _ in members):
+            digest = hashlib.sha256()
+            for path, _, data in sorted(members):
+                digest.update(path.encode() + b"\0" + hashlib.sha256(data).digest())
+            skills[name] = (digest.hexdigest()[:12], max(m for _, m, _ in members))
+    return skills
+
+
+def own_skills(inst: Instance) -> dict[str, tuple[str, float]]:
+    """Personal skills in the instance's home volume, read without starting it."""
+    if run(["docker", "volume", "inspect", inst.volume], check=False).returncode != 0:
+        return {}
+    tar = run(["docker", "run", "--rm", "--network", "none", "-v", f"{inst.volume}:/home:ro",
+               "--entrypoint", "sh", "agentbox-base", "-c",
+               "cd /home/.claude/skills 2>/dev/null && tar -c . || tar -c -T /dev/null"],
+              binary=True, what="reading the home volume").stdout
+    files = []
+    with tarfile.open(fileobj=io.BytesIO(tar)) as archive:
+        for member in archive.getmembers():
+            if member.isfile():
+                files.append((member.name.removeprefix("./"), member.mtime,
+                              archive.extractfile(member).read()))
+    return skills_in(files)
+
+
+def project_skills(inst: Instance) -> dict[str, dict[str, tuple[str, float]]]:
+    """Project skills in the workspace, per .claude/skills folder."""
+    found = {}
+    for folder, dirs, _ in os.walk(inst.workspace):
+        dirs[:] = [d for d in dirs if d not in ("node_modules", ".git")]
+        path = Path(folder)
+        if path.name == "skills" and path.parent.name == ".claude":
+            files = [(str(f.relative_to(path)), f.stat().st_mtime, f.read_bytes())
+                     for f in path.rglob("*") if f.is_file()]
+            found[str(path.relative_to(inst.workspace))] = skills_in(files)
+            dirs.clear()
+    return found
+
+
+def cmd_skills(names: list[str]) -> int:
+    for inst in pick(names):
+        a = assemble(inst)
+        step(inst.name)
+        rows = [["KIND", "SKILL", "WHERE", "CHANGE"]]
+        for path, layer, note in a.sources:
+            if path.startswith("skills/"):
+                rows.append(["managed", path.removeprefix("skills/"), layer, note])
+
+        now = {("own", "~/.claude/skills", name): skill for name, skill in own_skills(inst).items()}
+        for folder, skills in project_skills(inst).items():
+            now |= {("project", folder, name): skill for name, skill in skills.items()}
+
+        seen_file = inst.state / "skills-seen.json"
+        seen = {tuple(k.split("\t")): v for k, v in json.loads(seen_file.read_text()).items()} \
+            if seen_file.exists() else {}
+        for key in sorted(now):
+            kind, where, name = key
+            digest, mtime = now[key]
+            notes = []
+            if key not in seen:
+                notes.append(yellow("new"))
+            elif seen[key] != digest:
+                notes.append(yellow("changed"))
+            if notes:
+                notes[-1] += time.strftime(", %Y-%m-%d %H:%M", time.localtime(mtime))
+            if kind == "own" and name in a.skills:
+                notes.append(dim(f"the managed {name} wins over it"))
+            rows.append([kind, name, where, "; ".join(notes)])
+        for key in sorted(seen.keys() - now.keys()):
+            rows.append([key[0], key[2], key[1], red("removed")])
+        table(rows, indent="    ")
+        if not any(kind != "managed" for kind, *_ in rows[1:]):
+            say(dim("the agent hasn't written skills of its own"))
+        seen_file.write_text(json.dumps({"\t".join(k): v[0] for k, v in now.items()}, indent=1))
+    return 0
+
+
+# Vendored skills and rules --------------------------------------------------
+
+
+def read_vendor() -> list[tuple[str, str, str, str]]:
+    entries = []
+    for number, line in enumerate(Path("vendor.conf").read_text().splitlines(), 1):
+        fields = line.split("#", 1)[0].split()
+        if not fields:
+            continue
+        if len(fields) != 4 or not re.fullmatch(r"[0-9a-f]{40}", fields[1]):
+            raise Problem(f"vendor.conf line {number}: expected repo, a full commit id, from and to")
+        entries.append(tuple(fields))
+    return entries
+
+
+def cmd_vendor(update: bool) -> int:
+    if update:
+        step("Moving each repository to its newest commit")
+        text = Path("vendor.conf").read_text()
+        for repo in sorted({repo for repo, *_ in read_vendor()}):
+            newest = run(["git", "ls-remote", repo, "HEAD"], what=f"asking {repo}").stdout.split()[0]
+            text = re.sub(rf"(?m)^({re.escape(repo)}\s+)[0-9a-f]{{40}}", rf"\g<1>{newest}", text)
+            say(f"{repo}: {newest[:7]}")
+        Path("vendor.conf").write_text(text)
+    step("Fetching skills and rules at their pinned commits")
+    with tempfile.TemporaryDirectory() as tmp:
+        checkouts: dict[tuple[str, str], Path] = {}
+        for repo, commit, src, dest in read_vendor():
+            if (repo, commit) not in checkouts:
+                folder = Path(tmp, str(len(checkouts)))
+                run(["git", "init", "-q", str(folder)], what="git init")
+                run(["git", "-C", str(folder), "fetch", "-q", "--depth", "1", repo, commit],
+                    what=f"fetching {repo} at {commit[:7]}")
+                run(["git", "-C", str(folder), "checkout", "-q", "FETCH_HEAD"], what="checkout")
+                checkouts[repo, commit] = folder
+            origin = checkouts[repo, commit] / src
+            if not origin.exists():
+                raise Problem(f"{repo} has no {src} at {commit[:7]}")
+            links = [p for p in [origin, *origin.rglob("*")] if p.is_symlink()]
+            if links:
+                # Upstream files are data: a link could pull in files from this machine.
+                raise Problem(f"{repo}: {src} contains symlinks ({links[0].name}); refusing")
+            target = Path(dest)
+            shutil.rmtree(target, ignore_errors=True) if target.is_dir() else target.unlink(missing_ok=True)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(origin, target) if origin.is_dir() else shutil.copyfile(origin, target)
+            short = repo.removeprefix("https://github.com/")
+            say(f"{dest} " + dim(f"<- {short} {src} @ {commit[:7]}"))
+    step("Review with git diff, then ./box apply hands it to the instances")
+    return 0
+
+
+# Checks ---------------------------------------------------------------------
+
+
+def other_proxies(inst: Instance) -> str:
+    """name=ip of every other running instance's proxy, on its inner network."""
+    pairs = []
+    for project in json.loads(docker("compose", "ls", "--format", "json") or "[]"):
+        name = project["Name"]
+        if not name.startswith("agentbox-") or name == f"agentbox-{inst.name}":
+            continue
+        ip = docker("inspect", "-f", f'{{{{with index .NetworkSettings.Networks "{name}_inner"}}}}'
+                    "{{.IPAddress}}{{end}}", f"{name}-proxy-1", check=False)
+        if ip:
+            pairs.append(f"{name.removeprefix('agentbox-')}={ip}")
+    return " ".join(pairs)
+
+
+def check(inst: Instance) -> bool:
+    step(f"Checking {inst.name} ({inst.summary})")
+    a = assemble(inst)
+    inst.compose("up", "-d", "proxy", what="starting the proxy")
+    for _ in range(20):
+        if inst.compose("exec", "-T", "proxy", "nc", "-z", "127.0.0.1", "8888", check=False).returncode == 0:
+            break
+        time.sleep(0.5)
+
+    marker = f".agentbox-check-{os.getpid()}"
+    units = {"k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
+    env = {
+        "NAME": inst.name, "TYPE": inst.type, "CPUS": inst.cpus, "MEMORY": inst.memory,
+        "GPU": "yes" if inst.gpu else "no", "OTHER_PROXIES": other_proxies(inst), "MARKER": marker,
+        "MEMORY_BYTES": str(int(inst.memory[:-1]) * units[inst.memory[-1]]),
+        "ALLOW_RULES": str(a.allow_rules), "SKILLS": " ".join(a.skills), "RULES": " ".join(a.rules),
+        "SHELL_FILES": " ".join(a.shell_files), "HOME_FILES": " ".join(a.home_files),
+        "HAS_TOKEN": "yes" if (inst.secrets / "github-token").is_file() else "no",
+        "AGENTBOX_SUPERVISE": "0",
     }
+    script = Path("check.sh").read_text() + f"\n# The tools of type {inst.type}\n"
+    script += Path("types", inst.type, "check.sh").read_text()
+    flags = [arg for key, value in env.items() for arg in ("-e", f"{key}={value}")]
+    result = inst.compose("run", "--rm", "-T", "--no-deps", *flags,
+                          "-v", f"{ROOT / inst.state / 'allowlist.txt'}:/tmp/allowlist:ro",
+                          "agent", "bash", "-c", script, check=False)
 
-    local settings=()
-    for layer in base "types/$TYPE"; do
-        src=$layer/claude
-        [ -f "$src/settings.json" ] && settings+=("$src/settings.json")
-        if [ -f "$src/CLAUDE.md" ]; then
-            { [ -s "$new/CLAUDE.md" ] && echo; cat "$src/CLAUDE.md"; } >>"$new/CLAUDE.md"
-            echo "CLAUDE.md	$layer	appended" >>"$state/managed.txt"
-        fi
-        for f in "$src"/rules/*.md; do [ -f "$f" ] && place "$f" ".claude/rules/${f##*/}" "$layer"; done
-        for f in "$src"/skills/*/; do [ -f "$f/SKILL.md" ] && f=${f%/} && place "$f" ".claude/skills/${f##*/}" "$layer"; done
-    done
-    jq -s '
-        reduce .[] as $s ({};
-            . * ($s | del(.permissions.allow, .permissions.deny))
-            | .permissions.allow += ($s.permissions.allow // [])
-            | .permissions.deny += ($s.permissions.deny // []))
-        | .permissions.allow |= unique | .permissions.deny |= unique' \
-        "${settings[@]}" >"$new/managed-settings.json"
-    rsync -a --delete "$new/" "$state/claude/"
-    rm -rf "$new"
+    # (section, passed, what) for each check, in order.
+    results: list[tuple[str, bool, str]] = []
+    section = "Checks"
+    for line in result.stdout.splitlines():
+        if line.startswith("SECTION "):
+            section = line[8:]
+        elif line.startswith(("PASS ", "FAIL ")):
+            results.append((section, line[:4] == "PASS", line[5:]))
+    written = inst.workspace / marker
+    results.append(("Files", written.exists() and written.stat().st_uid == os.getuid(),
+                    "files the agent writes are yours on the host"))
+    written.unlink(missing_ok=True)
 
-    hosts=$(cat base/allowlist.txt "types/$TYPE/allowlist.txt" 2>/dev/null | grep -vE '^[[:space:]]*(#|$)' | sort -u)
-    printf '%s\n' "$hosts" >"$state/allowlist.txt"
-}
+    sections: dict[str, list[tuple[bool, str]]] = {}
+    for section, ok, what in results:
+        sections.setdefault(section, []).append((ok, what))
+    width = max(len(name) for name in sections)
+    for name, checks in sections.items():
+        failed = [what for ok, what in checks if not ok]
+        if failed:
+            say(f"{red('✗')} {name:<{width}}  " + red(f"{len(failed)} of {len(checks)} failed"))
+            for what in failed:
+                say(f"    {red('✗')} {what}")
+        else:
+            passed = "; ".join(what for _, what in checks) if len(checks) <= 2 else f"{len(checks)} checks"
+            say(f"{green('✓')} {name:<{width}}  " + dim(passed))
 
-# build_images [--fresh] type...
-build_images() {
-    local fresh=()
-    if [ "${1:-}" = --fresh ]; then fresh=(--pull --no-cache); shift; fi
-    echo "==> Building images: base proxy $*"
-    docker build -q "${fresh[@]}" -t agentbox-base base >/dev/null
-    docker build -q "${fresh[@]}" -t agentbox-proxy proxy >/dev/null
-    local t
-    for t in "$@"; do
-        docker build -q -t "agentbox-$t" "types/$t" >/dev/null
-    done
-}
+    failed = sum(not ok for _, ok, _ in results)
+    if len(results) < 2:  # the checks didn't run: show why
+        other = [line for line in (result.stdout + result.stderr).splitlines()
+                 if not line.startswith(("PASS ", "FAIL ", "SECTION "))]
+        for line in other[-15:]:
+            say(dim(f"| {line}"))
+    if failed or len(results) < 2:
+        say(red(f"{inst.name}: {failed} of {len(results)} checks failed"))
+        return False
+    say(green(f"{inst.name}: all {len(results)} checks passed"))
+    return True
 
-agent_state() { docker compose exec -T agent cat /tmp/agent.state 2>/dev/null || echo "not running"; }
 
-# Wait until the loaded instance's agent is up, or needs a login.
-wait_ready() {
-    local deadline=$((SECONDS + 180)) state
-    while :; do
-        state=$(agent_state)
-        case $state in
-            ready) echo "    $NAME: ready"; return 0 ;;
-            needs-login*) echo "    $NAME: not logged in yet; run: ./box login $NAME"; return 0 ;;
-        esac
-        if ((SECONDS >= deadline)); then
-            echo "    $NAME: $state, gave up waiting; see ./box logs $NAME"
-            return 1
-        fi
-        sleep 2
-    done
-}
+def cmd_check(names: list[str]) -> int:
+    instances = pick(names)
+    build_images(types_of(instances))
+    return 0 if all([check(inst) for inst in instances]) else 1
 
-types_of() {
-    local n
-    for n in "$@"; do load "$n"; echo "$TYPE"; done | sort -u
-}
 
-cmd_up() {
-    local n failed=0
-    # shellcheck disable=SC2046
-    build_images $(types_of "$@")
-    for n in "$@"; do
-        load "$n"
-        write_policy
-        echo "==> Starting $n ($TYPE, $CPUS cpus, $MEMORY, gpu $GPU)"
-        docker compose up -d --remove-orphans 2>&1 | grep -vE '^ (Container|Network|Volume) .* (Running|Creating|Created|Starting|Started|Healthy|Waiting) ?$' || true
-    done
-    echo "==> Waiting for the agents"
-    for n in "$@"; do
-        load "$n"
-        wait_ready || failed=1
-    done
-    return "$failed"
-}
+# Command line ---------------------------------------------------------------
 
-cmd_down() {
-    local n
-    for n in "$@"; do
-        load "$n"
-        docker compose down
-    done
-}
 
-cmd_status() {
-    local fmt="%-14s %-8s %5s %7s %4s  %s\n" n known running p
-    # shellcheck disable=SC2059
-    printf "$fmt" NAME TYPE CPUS MEMORY GPU STATE
-    for n in $(names); do
-        load "$n"
-        # shellcheck disable=SC2059
-        printf "$fmt" "$NAME" "$TYPE" "$CPUS" "$MEMORY" "$GPU" "$(agent_state)"
-    done
-    # Instances with containers or disks but no line in instances.conf.
-    known=" $(names | tr '\n' ' ')"
-    running=$( (docker compose ls -a --format json | jq -r '.[].Name'; docker volume ls -q) |
-        sed -nE 's/^agentbox-([a-z0-9-]+)(-home)?$/\1/p' | sed -E 's/-home$//' | sort -u)
-    for p in $running; do
-        [[ $known == *" $p "* ]] && continue
-        echo "$p: not in instances.conf, but has containers or a home volume (./box rm $p deletes them)"
-    done
-}
+def main() -> int:
+    os.chdir(ROOT)
+    parser = argparse.ArgumentParser(
+        prog="./box", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Run Claude Code agents, each in a box of its own. Instances are the lines\n"
+                    "of instances.conf; commands that take names act on all of them when given none.")
+    commands = parser.add_subparsers(dest="command", title="commands", metavar="<command>")
 
-cmd_login() {
-    load "$1"
-    write_policy
-    docker compose up -d proxy
-    docker compose stop agent
-    docker compose run --rm agent claude auth login
-    docker compose run --rm agent claude auth status --text
-    docker compose up -d agent
-    wait_ready
-}
+    def command(name: str, help: str, takes: str = "") -> argparse.ArgumentParser:
+        sub = commands.add_parser(name, help=help, description=help)
+        if takes == "names":
+            sub.add_argument("names", nargs="*", metavar="name")
+        elif takes == "name":
+            sub.add_argument("name")
+        return sub
 
-cmd_setup() {
-    load "$1"
-    write_policy
-    docker compose up -d proxy
-    docker compose stop agent
-    docker compose run --rm agent claude remote-control --name "$NAME" --permission-mode dontAsk || true
-    docker compose up -d agent
-    wait_ready
-}
+    command("up", "build what changed, start, and wait until each agent is up", "names")
+    command("status", "every instance with its size and what its agent is doing")
+    command("login", "sign an instance in with your claude.ai account", "name")
+    command("apply", "hand edits to layers (allowlists, settings, skills, shell, home files) "
+                     "to running instances; sessions stay up", "names")
+    command("skills", "managed skills, and the ones each agent wrote, with what changed "
+                      "since you last looked", "names")
+    secret = command("secret", "set an instance's secret (asks for the value), list them, "
+                               "or remove one", "name")
+    secret.add_argument("key", nargs="?", help="e.g. github-token; leave out to list")
+    secret.add_argument("--rm", action="store_true", help="remove the secret")
+    command("logs", "follow an agent's output", "name")
+    command("shell", "a shell in an instance's agent container", "name")
+    command("config", "the final compose configuration, and where each assembled file came from", "name")
+    command("denied", "hosts an instance's proxy refused", "name")
+    command("check", "prove each box holds: files, network, isolation, limits, health", "names")
+    vendor = command("vendor", "fetch the skills and rules in vendor.conf at their pinned commits")
+    vendor.add_argument("--update", action="store_true", help="move them to the newest commits first")
+    build = command("build", "rebuild images from scratch (new Claude Code, OS updates)")
+    build.add_argument("types", nargs="*", metavar="type")
+    command("down", "stop instances; workspaces, homes and logins are kept", "names")
+    command("rm", "delete an instance's containers and home volume (asks first)", "name")
 
-cmd_allow() {
-    local n
-    for n in "$@"; do
-        load "$n"
-        write_policy
-        echo "==> $n: $(wc -l <".state/$n/allowlist.txt") allowed hosts, $(jq '.permissions.allow | length' ".state/$n/claude/managed-settings.json") permission rules, $(grep -c '^.claude/skills/' ".state/$n/managed.txt") skills, $(grep -c '^.claude/rules/' ".state/$n/managed.txt") rules"
-        # Squid reads the allowlist at start; Claude reloads its settings itself.
-        docker compose ps -q proxy | grep -q . && docker compose restart proxy
-    done
-}
+    args = parser.parse_args()
+    if args.command is None:
+        parser.print_help()
+        return 0
+    handlers = {
+        "up": lambda: cmd_up(args.names), "down": lambda: cmd_down(args.names),
+        "status": cmd_status, "login": lambda: cmd_login(args.name),
+        "apply": lambda: cmd_apply(args.names), "skills": lambda: cmd_skills(args.names),
+        "secret": lambda: cmd_secret(args.name, args.key, args.rm),
+        "logs": lambda: cmd_logs(args.name), "shell": lambda: cmd_shell(args.name),
+        "config": lambda: cmd_config(args.name), "denied": lambda: cmd_denied(args.name),
+        "check": lambda: cmd_check(args.names), "vendor": lambda: cmd_vendor(args.update),
+        "build": lambda: cmd_build(args.types), "rm": lambda: cmd_rm(args.name),
+    }
+    try:
+        return handlers[args.command]()
+    except Problem as problem:
+        print(red(f"box: {problem}"), file=sys.stderr)
+        if problem.hint:
+            print(dim(f"     {problem.hint}"), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
 
-cmd_denied() {
-    load "$1"
-    docker compose exec -T -u squid proxy cat /var/log/squid/access.log |
-        awk '$4 ~ /DENIED/ {print $6}' | sort | uniq -c | sort -rn
-}
 
-# The inner-network address of every other running instance's proxy, as
-# name=ip, for the isolation checks.
-other_proxies() {
-    local p
-    for p in $(docker compose ls --format json | jq -r '.[].Name' | grep '^agentbox-'); do
-        [ "$p" = "agentbox-$NAME" ] && continue
-        docker inspect -f "{{with index .NetworkSettings.Networks \"${p}_inner\"}}${p#agentbox-}={{.IPAddress}}{{end}}" "$p-proxy-1" 2>/dev/null || true
-    done | tr '\n' ' '
-}
-
-cmd_check() {
-    local n failed=0
-    # shellcheck disable=SC2046
-    build_images $(types_of "$@")
-    for n in "$@"; do
-        load "$n"
-        write_policy
-        echo "==> Checking $n"
-        OTHER_PROXIES=$(other_proxies) ./check.sh || failed=1
-    done
-    return "$failed"
-}
-
-# skill_hashes <folder>: "name hash mtime" for each skill (a folder with a
-# SKILL.md) in it. The same code runs on the host and in a container.
-skill_hashes='
-    cd "$1" 2>/dev/null || exit 0
-    for d in */; do
-        d=${d%/}
-        [ -f "$d/SKILL.md" ] || continue
-        h=$(find "$d" -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-12)
-        t=$(find "$d" -type f -printf "%T@\n" | sort -n | tail -1 | cut -d. -f1)
-        echo "$d $h $t"
-    done'
-
-cmd_skills() {
-    local n fmt="    %-9s %-22s %-18s %s\n" line kind name hash time where was note dir
-    for n in "$@"; do
-        load "$n"
-        write_policy
-        echo "==> $n"
-        # shellcheck disable=SC2059
-        printf "$fmt" KIND SKILL FROM CHANGE
-        while IFS=$'\t' read -r name layer note; do
-            # shellcheck disable=SC2059
-            printf "$fmt" managed "${name#.claude/skills/}" "$layer" "${note:-}"
-        done < <(grep '^.claude/skills/' ".state/$n/managed.txt")
-
-        # Skills the agent wrote: personal ones in its home volume, and project
-        # ones in its workspace. Compared with what you saw last time.
-        {
-            if docker volume inspect "agentbox-$n-home" >/dev/null 2>&1; then
-                docker run --rm --network none --entrypoint bash -v "agentbox-$n-home:/h:ro" \
-                    agentbox-base -c "$skill_hashes" _ /h/.claude/skills | sed 's/^/own ~\/.claude\/skills /'
-            fi
-            while read -r dir; do
-                bash -c "$skill_hashes" _ "$dir" | sed "s|^|project ${dir#workspaces/$n/} |"
-            done < <(find "workspaces/$n" -type d -path '*/.claude/skills' -not -path '*/node_modules/*' 2>/dev/null)
-        } >".state/$n/skills.now"
-
-        while read -r kind where name hash time; do
-            was=$(awk -v w="$where" -v s="$name" '$2 == w && $3 == s {print $4}' ".state/$n/skills.seen" 2>/dev/null || true)
-            if [ -z "$was" ]; then note="new"
-            elif [ "$was" != "$hash" ]; then note="changed"
-            else note=""
-            fi
-            [ -n "$note" ] && note+=", $(date -d "@$time" '+%F %R')"
-            if [ "$kind" = own ] && [ -d ".state/$n/claude/.claude/skills/$name" ]; then
-                note+="${note:+; }managed $name wins over it"
-            fi
-            # shellcheck disable=SC2059
-            printf "$fmt" "$kind" "$name" "$where" "$note"
-        done <".state/$n/skills.now"
-        while read -r kind where name _; do
-            # shellcheck disable=SC2059
-            grep -q "^$kind $where $name " ".state/$n/skills.now" ||
-                printf "$fmt" "$kind" "$name" "$where" "removed"
-        done < <(cat ".state/$n/skills.seen" 2>/dev/null)
-        mv ".state/$n/skills.now" ".state/$n/skills.seen"
-    done
-}
-
-cmd_secret() {
-    local key=${2:-} value
-    load "$1"
-    if [ -z "$key" ]; then
-        ls -1 "$SECRETS_DIR" 2>/dev/null
-        return
-    fi
-    [[ $key =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "secret names use lowercase letters, digits and dashes"
-    mkdir -p -m 700 "$SECRETS_DIR" && chmod 700 "${SECRETS_DIR%/*}"
-    if [ "${3:-}" = --rm ]; then
-        rm -f "$SECRETS_DIR/$key"
-        echo "$NAME: removed $key"
-        return
-    fi
-    if [ -t 0 ]; then
-        read -r -s -p "Value for $NAME's $key (not shown): " value
-        echo
-    else
-        value=$(cat)
-    fi
-    [ -n "$value" ] || die "empty value, nothing saved"
-    (umask 077 && printf '%s\n' "$value" >"$SECRETS_DIR/$key")
-    echo "$NAME: saved $key; the agent reads it at /run/secrets/$key (no restart needed)"
-}
-
-cmd_vendor() {
-    local repo commit from to newest src tmp
-    tmp=$(mktemp -d)
-    # shellcheck disable=SC2064
-    trap "rm -rf '$tmp'" EXIT
-    if [ "${1:-}" = --update ]; then
-        for repo in $(grep -vE '^[[:space:]]*(#|$)' vendor.conf | awk '{print $1}' | sort -u); do
-            newest=$(git ls-remote "$repo" HEAD | cut -f1)
-            [[ $newest =~ ^[0-9a-f]{40}$ ]] || die "could not read the newest commit of $repo"
-            sed -i -E "s|^($repo[[:space:]]+)[0-9a-f]{40}|\1$newest|" vendor.conf
-            echo "==> $repo: ${newest:0:7}"
-        done
-    fi
-    while read -r repo commit from to; do
-        src="$tmp/$(echo "$repo $commit" | sha1sum | cut -c1-12)"
-        if [ ! -d "$src" ]; then
-            git init -q "$src"
-            git -C "$src" fetch -q --depth 1 "$repo" "$commit"
-            git -C "$src" checkout -q FETCH_HEAD
-        fi
-        [ -e "$src/$from" ] || die "$repo has no $from at ${commit:0:7}"
-        # Upstream files are data: no links that could pull in files from this machine.
-        [ -z "$(find "$src/$from" -type l)" ] || die "$repo: $from contains symlinks, refusing"
-        rm -rf "${to:?}"
-        mkdir -p "$(dirname "$to")"
-        cp -r "$src/$from" "$to"
-        echo "    $to <- ${repo#https://github.com/} $from @ ${commit:0:7}"
-    done < <(grep -vE '^[[:space:]]*(#|$)' vendor.conf)
-    echo "==> Review with git diff, then ./box allow to hand it to the instances"
-}
-
-cmd_build() {
-    local types=("$@")
-    [ ${#types[@]} -gt 0 ] || mapfile -t types < <(ls types)
-    build_images --fresh "${types[@]}"
-    echo "==> Done. Run ./box up to move instances onto the new images."
-}
-
-cmd_rm() {
-    local name=$1 answer
-    [[ $name =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "bad name '$name'"
-    read -r -p "Delete $name's containers and home volume (its login and config)? workspaces/$name is kept. Type the name to confirm: " answer
-    [ "$answer" = "$name" ] || die "not confirmed"
-    docker compose -p "agentbox-$name" down --remove-orphans
-    docker volume rm "agentbox-$name-home" 2>/dev/null || true
-    rm -rf ".state/$name"
-}
-
-command=${1:-help}
-shift || true
-case $command in
-    up | down | allow | check | skills)
-        [ $# -gt 0 ] || set -- $(names)
-        "cmd_$command" "$@" ;;
-    login | setup | logs | shell | denied | rm | config)
-        [ $# -eq 1 ] || die "usage: ./box $command <name>"
-        case $command in
-            logs) load "$1"; exec docker compose logs -f agent ;;
-            shell) load "$1"; exec docker compose exec agent bash ;;
-            config)
-                load "$1"
-                write_policy
-                docker compose config
-                echo "# Managed files in /etc/claude-code, and the layer each came from:"
-                sed 's/^/#   /; s/\t/  <- /; s/\t/  /' ".state/$1/managed.txt"
-                ;;
-            *) "cmd_$command" "$1" ;;
-        esac ;;
-    secret)
-        [ $# -ge 1 ] && [ $# -le 3 ] || die "usage: ./box secret <name> [key [--rm]]"
-        cmd_secret "$@" ;;
-    vendor) cmd_vendor "$@" ;;
-    status) cmd_status ;;
-    build) cmd_build "$@" ;;
-    help | -h | --help) usage ;;
-    *) usage >&2; exit 2 ;;
-esac
+if __name__ == "__main__":
+    sys.exit(main())

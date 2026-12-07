@@ -18,14 +18,16 @@ services:
 
     # Files: the image is read-only; writable are this instance's workspace,
     # its home (login, config, caches, skills it writes) and scratch space.
-    # Read-only: its managed Claude folder (settings, CLAUDE.md, rules, skills;
-    # assembled by ./box) and its secrets.
+    # Read-only, assembled by ./box from the layers: its managed Claude folder
+    # (settings, CLAUDE.md, rules, skills) and its terminal settings and
+    # starting home files. And its secrets.
     read_only: true
     tmpfs: [/tmp, /run, /var/tmp]
     volumes:
       - ./workspaces/${NAME}:/work/${NAME}
       - home:/root
       - ./.state/${NAME}/claude:/etc/claude-code:ro
+      - ./.state/${NAME}/instance:/etc/agentbox/instance:ro
       - ${SECRETS_DIR:?}:/run/secrets:ro
 
     # Machine size, from instances.conf.
@@ -63,8 +65,8 @@ services:
       start_period: 150s
       start_interval: 5s
 
-  # The instance's only way out: allows the hosts in base/allowlist.txt plus
-  # types/<type>/allowlist.txt, refuses everything else.
+  # The instance's only way out: allows the hosts in its layers'
+  # allowlist.txt files, refuses everything else.
   proxy:
     image: agentbox-proxy
     pull_policy: never

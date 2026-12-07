@@ -1,0 +1,7 @@
+# Loaded by every bash in the box: interactive shells and Claude's Bash tool
+# through ~/.bashrc (agent-seed adds the line), and `bash -c` through BASH_ENV.
+# It loads the instance's terminal settings, assembled by ./box from the
+# layers' shell/ folders.
+if [ -r /etc/agentbox/instance/shell.sh ]; then
+    . /etc/agentbox/instance/shell.sh
+fi
